@@ -138,13 +138,13 @@ def __getattr__(name):
         @classmethod
         def validate_params(cls, params):
             extra = params.extra_args or {}
-            if not 0 < float(extra.get(PENALTY, 1)) or not 1 <= int(extra.get(WINDOW, 50)) <= 100:
+            if not 0 < float(extra.get(PENALTY, 1)) or not 1 <= int(extra.get(WINDOW, 50)) <= 256:
                 raise ValueError("Invalid window penalty")
 
         def __init__(self, vllm_config, device, is_pin_memory):
             self.device, self.states = device, {}
             self.capacity = vllm_config.scheduler_config.max_num_seqs
-            self.window = 100
+            self.window = 256
             self.host = torch.full((self.capacity, self.window), -1, dtype=torch.long, pin_memory=is_pin_memory)
             self.histories = torch.empty_like(self.host, device=device)
             self.alphas = torch.ones((self.capacity, self.window + 1), dtype=torch.float32, device=device)
@@ -190,7 +190,7 @@ def __getattr__(name):
                         host[row, :len(recent)] = recent
                 self.histories[:n].copy_(self.host[:n], non_blocking=True)
                 penalty_kernel[(n,)](logits, self.histories, self.alphas, logits.stride(0),
-                                     self.window, logits.shape[-1], 128, num_warps=4)
+                                     self.window, logits.shape[-1], 256, num_warps=4)
                 return logits
             # CPU oracle for focused state/penalty tests without a GPU.
             for row, (history, penalty, window) in self.states.items():

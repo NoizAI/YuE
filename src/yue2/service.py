@@ -109,6 +109,23 @@ class GenerateRequest(BaseModel):
         return self
 
 
+def instrumental_plan_sampling(request):
+    """Sampling for SpeechService's section-only instrumental melody plans.
+
+    Keep this scoped to the existing instrumental request contract; vocal plans,
+    full plans and audio rendering retain their original sampling defaults.
+    """
+    if (request.get("stage") == "plan" and request.get("cot") == "melody"
+            and request.get("abc") is None
+            and request.get("lyrics", "").split() == ["[Intro]", "[Verse]", "[Chorus]", "[Outro]"]
+            and "instrumental, no vocals, no singing, no choir, no spoken words"
+                in request.get("style", "").lower()):
+        return {"temperature": .9, "top_p": .9, "top_k": 30,
+                "repetition_penalty": 1.005, "penalty_window": 180,
+                "min_tokens": 32, "max_tokens": 4096}
+    return None
+
+
 def build_pipeline(settings):
     from .pipeline import YuE2Pipeline
     from .protocol import GenerationConfig
@@ -567,6 +584,8 @@ class JobWorker:
             raise InterruptedError("Cancelled after saving")
         self.store.finish(job_id, "truncated" if plan.truncated else "succeeded", result={
             "output_type": "score",
+            **({"abc_sampling": instrumental_plan_sampling(context["request"])}
+               if instrumental_plan_sampling(context["request"]) else {}),
             "score_url": f"/v1/jobs/{job_id}/score",
             "truncated": {"abc": plan.truncated},
             "timing": {"abc": plan.timing, "e2e_seconds": time.monotonic() - started},
@@ -607,6 +626,7 @@ class JobWorker:
                 started = time.monotonic()
                 plan = self.pipeline.plan(
                     **{key: value for key, value in request.items() if key != "stage"},
+                    abc_sampling=instrumental_plan_sampling(request),
                     cancelled=context["cancelled"], on_token=context["token"])
                 self._save_plan(context, plan, started)
             else:

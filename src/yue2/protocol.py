@@ -35,7 +35,7 @@ class Sampling:
             raise ValueError("Sampling numbers must be finite")
         if not 0 <= self.temperature <= 5 or not 0 < self.top_p <= 1 or self.top_k < 1:
             raise ValueError("Invalid sampling temperature/top_p/top_k")
-        if self.repetition_penalty <= 0 or not 1 <= self.penalty_window <= 100:
+        if self.repetition_penalty <= 0 or not 1 <= self.penalty_window <= 256:
             raise ValueError("Invalid repetition penalty/window")
         if not 0 <= self.min_tokens <= self.max_tokens or self.max_tokens < 1:
             raise ValueError("Require 0 <= min_tokens <= max_tokens")
