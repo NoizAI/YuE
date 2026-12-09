@@ -86,6 +86,7 @@ class SongRequest:
     abc: str | None = None
     cfg_scale: float | None = None
     id: str = "song"
+    adapter: str | None = None
 
     def __post_init__(self):
         if self.cot not in INSTRUCTIONS:
