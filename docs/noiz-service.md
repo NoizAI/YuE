@@ -12,7 +12,6 @@ Docker 路径还需要 Docker Compose 与 NVIDIA Container Toolkit。
 ```bash
 git clone https://github.com/NoizAI/YuE.git
 cd YuE
-git switch codex/fastapi-inference-acceleration
 cp .env.example .env
 # 编辑 .env：用 openssl rand -hex 32 的结果替换 YUE2_API_KEY。
 # YUE2_GPU_DEVICE 指定空闲 GPU 的 UUID（nvidia-smi -L 查看），默认 GPU 0。
@@ -114,6 +113,15 @@ curl -X POST -H "Authorization: Bearer $YUE2_API_KEY" "http://127.0.0.1:8000/v1/
 `cot=melody`；此服务不包含原音频转谱。`cfg_scale` 默认沿用上游各模式对应值。
 请求体限 256 KiB，文本另有长度验证。若乐谱或生成内容超出模型上下文，任务会失败，不偷偷截短。
 队列满返回 429（带 Retry-After），未就绪返回 503。
+
+哼唱成曲由上游先用 SheetSage2 提取主题，再提交 `mode=hum_to_song`、`cot=melody`、
+`theme_abc` 和歌词。打开 `YUE2_HUM_TO_SONG=true` 前，将配套的 `shared_hum` 渲染模块及其
+依赖从业务 worker 发布物只读挂载到容器，并把挂载目录加入 `PYTHONPATH`。每个任务生成一版，
+上游用不同种子和幂等键提交两次。支持哼唱的就绪 worker 会在 `/internal/load` 的 `features`
+中报告 `hum_to_song`。普通生成沿用默认 9,000 个语义 token。
+
+生产镜像从合入 `main` 的提交构建，并以提交 SHA 标记。启用 KTO 的 worker 继续将现有 adapter
+只读挂载到 `YUE2_KTO_ADAPTER_PATH`；更新容器时保留模型缓存和任务数据卷。
 
 取消/超时在 token、合成步和解码块之间检查，不能立即抢占已执行的 GPU 运算。
 超时默认 1200 秒，从开始执行计时，不含排队；保存期间的取消要等保存结束。

@@ -143,7 +143,7 @@ class YuE2Pipeline:
                  vae_core_frames=None, quantization="none", offload_ar=False, progress=True,
                  resident_models=False, vllm_max_num_seqs=4,
                  vllm_max_num_batched_tokens=8192,
-                 vllm_gpu_memory_utilization=.3):
+                 vllm_gpu_memory_utilization=.3, kto_adapter_path=None):
         if not isinstance(resident_models, bool):
             raise TypeError("resident_models must be True or False")
         if resident_models and offload_ar:
@@ -154,6 +154,8 @@ class YuE2Pipeline:
         self.progress = progress
         if backend not in {"torch", "torch-eager", "vllm"}:
             raise ValueError("backend must be torch, torch-eager, or vllm")
+        if kto_adapter_path is not None and backend != "vllm":
+            raise ValueError("KTO requires the vLLM backend")
         if quantization not in {"none", "fp8"}:
             raise ValueError("quantization must be none or fp8")
         if not 0 < memory_budget_gib:
@@ -182,6 +184,7 @@ class YuE2Pipeline:
         self.vllm_max_num_seqs = vllm_max_num_seqs
         self.vllm_max_num_batched_tokens = vllm_max_num_batched_tokens
         self.vllm_gpu_memory_utilization = float(vllm_gpu_memory_utilization)
+        self.kto_adapter_path = Path(kto_adapter_path) if kto_adapter_path is not None else None
         self._vllm_start_lock = threading.Lock()
         self.memory_budget_gib = float(memory_budget_gib)
         self.vae_core_frames = vae_core_frames if vae_core_frames is not None else (512 if memory_budget_gib <= 12 else 1024)
@@ -316,9 +319,12 @@ class YuE2Pipeline:
             raise ValueError("Plan prefix disagrees with request/exact ABC IDs")
         sampling = resolve_sampling(sampling, self.generation_config.semantic)
         negative = negative_prefix(request, self.tokenizer, plan.abc_ids) if request.guidance != 1 else None
+        if request.adapter and self.backend != "vllm":
+            raise ValueError("This KTO build requires the vLLM backend")
+        adapter_options = {"adapter": request.adapter} if request.adapter else {}
         ids, timing, truncated = self._generate(plan.prefix, sampling, request.seed, "semantic",
                         negative=negative, cfg_scale=request.guidance, legacy_off=request.cot == "off",
-                        cancelled=cancelled, on_token=on_token)
+                        cancelled=cancelled, on_token=on_token, **adapter_options)
         return SemanticResult(plan, [int(t) - CODEC_OFFSET for t in ids], timing, truncated)
 
     def synthesize(self, semantic, *, cancelled=None):
@@ -346,6 +352,13 @@ class YuE2Pipeline:
         self._model, self._vae = None, None
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
+
+    @property
+    def ready_adapters(self):
+        worker = getattr(self, "_vllm_worker", None)
+        if worker is None or worker.closed or worker.process.poll() is not None:
+            return ()
+        return worker.adapters
 
     def preload(self):
         """Load reusable weights and start the persistent AR engine before traffic."""

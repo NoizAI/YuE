@@ -145,7 +145,7 @@ class JobStore:
         claimed = self.claim_many(1)
         return claimed[0] if claimed else None
 
-    def claim_many(self, limit):
+    def claim_many(self, limit, *, same_adapter=False):
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise ValueError("claim limit must be a positive integer")
         with self.connect() as db:
@@ -154,11 +154,17 @@ class JobStore:
                 "SELECT snapshot, request FROM jobs WHERE status='queued' ORDER BY created, id LIMIT ?",
                 (limit,)).fetchall()
             claimed = []
+            adapter = None
             for row in rows:
+                request = json.loads(row[1])
+                if same_adapter:
+                    if claimed and request.get("adapter") != adapter:
+                        break
+                    adapter = request.get("adapter")
                 job = json.loads(row[0])
                 job.update(status="running", stage="claimed_waiting", started_at=time.time())
                 self._write(db, job)
-                claimed.append((job, json.loads(row[1])))
+                claimed.append((job, request))
             return claimed
 
     def progress(self, job_id, **fields):

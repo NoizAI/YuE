@@ -42,6 +42,7 @@ class Settings(BaseModel):
     vae_revision: str | None = None
     device: str = "cuda"
     backend: Literal["torch", "torch-eager", "vllm"] = "vllm"
+    kto_adapter_path: Path | None = None
     resident_models: bool = True
     memory_budget_gib: float = Field(default=30, gt=2, allow_inf_nan=False)
     quantization: Literal["none", "fp8"] = "none"
@@ -62,11 +63,14 @@ class Settings(BaseModel):
     warmup: bool = True
     local_files_only: bool = False
     lyric_align: bool = False
+    hum_to_song: bool = False
     lyric_align_model: str = "MahmoudAshraf/mms-300m-1130-forced-aligner"
     lyric_align_whisper_model: str = "base"
 
     @model_validator(mode="after")
     def compatible_backend(self):
+        if self.kto_adapter_path is not None and self.backend != "vllm":
+            raise ValueError("KTO requires the vLLM backend")
         if self.backend == "vllm" and self.quantization != "none":
             raise ValueError("The current vLLM adapter does not support FP8")
         if self.backend == "vllm" and self.ar_concurrency > self.vllm_max_num_seqs:
@@ -83,6 +87,9 @@ class GenerateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     n: int = Field(default=1, ge=1, le=2, strict=True)
     stage: Literal["audio", "plan"] = "audio"
+    mode: Literal["hum_to_song"] | None = None
+    theme_abc: str | None = Field(default=None, min_length=1, max_length=32000)
+    adapter: Literal["kto"] | None = None
     style: str = Field(min_length=1, max_length=2000)
     lyrics: str = Field(min_length=1, max_length=16000)
     cot: Literal["full", "melody", "off"] = "full"
@@ -91,7 +98,7 @@ class GenerateRequest(BaseModel):
     cfg_scale: float | None = Field(default=None, ge=0, le=20)
     lyric_timestamps: bool = Field(default=False, strict=True)
 
-    @field_validator("style", "lyrics", "abc")
+    @field_validator("style", "lyrics", "abc", "theme_abc")
     @classmethod
     def nonblank(cls, value):
         if value is not None and not value.strip():
@@ -100,10 +107,18 @@ class GenerateRequest(BaseModel):
 
     @model_validator(mode="after")
     def score_mode(self):
+        if self.mode == "hum_to_song":
+            if (self.n != 1 or self.stage != "audio" or self.cot != "melody" or not self.theme_abc
+                    or self.abc is not None or self.adapter is not None or self.cfg_scale is not None):
+                raise ValueError("Hum to Song requires one base audio job with a Vocal theme")
+        elif self.theme_abc is not None:
+            raise ValueError("A Vocal theme requires Hum to Song mode")
         if self.stage == "plan" and (self.cot == "off" or self.abc is not None):
             raise ValueError("Plan-only jobs require cot=full or melody and no supplied ABC")
         if self.abc is not None and self.cot == "off":
             raise ValueError("ABC requires cot=full or melody")
+        if self.adapter and (self.stage != "audio" or self.abc is None or self.cfg_scale not in (None, 1.0)):
+            raise ValueError("KTO requires audio rendering with a prepared ABC score and CFG=1")
         if self.stage == "plan" and self.lyric_timestamps:
             raise ValueError("Lyric timestamps require stage=audio")
         return self
@@ -136,6 +151,7 @@ def build_pipeline(settings):
         vllm_max_num_seqs=settings.vllm_max_num_seqs,
         vllm_max_num_batched_tokens=settings.vllm_max_num_batched_tokens,
         vllm_gpu_memory_utilization=settings.vllm_gpu_memory_utilization,
+        kto_adapter_path=settings.kto_adapter_path,
         vae_core_frames=settings.vae_core_frames, local_files_only=settings.local_files_only,
         generation_config=GenerationConfig(ode_steps=settings.ode_steps), progress=False)
 
@@ -223,11 +239,15 @@ class JobWorker:
         self.startup_error = False
         self.boot_id = uuid.uuid4().hex
         self.pipeline = None
+        self.hum_renderer = None
         self.thread = None
         self.lock_file = None
         self.overlap_control = None
 
     def start(self):
+        if self.settings.hum_to_song:
+            from shared_hum import render
+            self.hum_renderer = render
         self.lock_file = (self.root / "worker.lock").open("a+")
         try:
             fcntl.flock(self.lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -368,7 +388,9 @@ class JobWorker:
                 # Briefly coalesce simultaneous submissions into one vLLM scheduling wave.
                 if self.stop_event.wait(self.settings.ar_batch_wait_ms / 1000):
                     return None
-            claimed = self.store.claim_many(self.settings.ar_concurrency)
+            claimed = self.store.claim_many(
+                self.settings.ar_concurrency, same_adapter=self.settings.kto_adapter_path is not None,
+            )
             if claimed:
                 return claimed
             self.wake.wait(0.5)
@@ -383,6 +405,7 @@ class JobWorker:
             "parallel_ar_eligible", "generate_ar", "render_ar"))
         if not supports or not all(
                 context["request"].get("stage") != "plan"
+                and not context["request"].get("mode")
                 and self.pipeline.parallel_ar_eligible(context["request"])
                 for context in contexts):
             return {"kind": "exclusive", "contexts": contexts}
@@ -621,7 +644,18 @@ class JobWorker:
             if context["cancelled"]():
                 raise InterruptedError("Cancelled before generation")
             request = context["request"]
-            if request.get("stage") == "plan":
+            if request.get("mode") == "hum_to_song":
+                if self.hum_renderer is None:
+                    raise ValueError("Hum to Song is disabled")
+                arguments = dict(request)
+                arguments.pop("mode")
+                theme = arguments.pop("theme_abc")
+                result = self.hum_renderer(
+                    self.pipeline, theme, arguments, self.root,
+                    cancelled=context["cancelled"], on_token=context["token"],
+                    on_stage=context["stage"])
+                self._save_result(context, result)
+            elif request.get("stage") == "plan":
                 context["stage"]("planning")
                 started = time.monotonic()
                 plan = self.pipeline.plan(
@@ -804,6 +838,7 @@ class JobWorker:
         while index < len(contexts):
             context = contexts[index]
             if (not supports or context["request"].get("stage") == "plan"
+                    or context["request"].get("mode")
                     or not self.pipeline.parallel_ar_eligible(context["request"])):
                 rebuild |= self._execute_serial(context)
                 index += 1
@@ -811,6 +846,7 @@ class JobWorker:
             end = index + 1
             while (end < len(contexts)
                    and contexts[end]["request"].get("stage") != "plan"
+                   and not contexts[end]["request"].get("mode")
                    and self.pipeline.parallel_ar_eligible(contexts[end]["request"])):
                 end += 1
             rebuild |= self._execute_parallel_segment(contexts[index:end])
@@ -931,9 +967,12 @@ def create_app(settings=None, pipeline_factory=None, aligner_factory=None):
 
     @app.get("/internal/load", dependencies=[Depends(authorize)])
     def load():
+        ready = worker.ready and not (worker.root / "draining").exists()
+        adapters = worker.pipeline.ready_adapters if ready and settings.kto_adapter_path is not None else ()
         return {**worker.store.load_snapshot(), "schema_version": 1,
                 "boot_id": worker.boot_id,
-                "ready": worker.ready and not (worker.root / "draining").exists(),
+                "ready": ready, "adapters": adapters,
+                "features": ["hum_to_song"] if ready and worker.hum_renderer is not None else [],
                 "capacity": settings.max_pending, "ar_concurrency": settings.ar_concurrency,
                 "nar_batch_size": settings.nar_batch_size}
 
@@ -941,10 +980,21 @@ def create_app(settings=None, pipeline_factory=None, aligner_factory=None):
     def submit(request: GenerateRequest, idempotency_key: str | None = Header(default=None, min_length=1, max_length=128), x_admission_id: str | None = Header(default=None, max_length=128)):
         if (worker.root / "draining").exists() or not worker.ready or worker.stop_event.is_set():
             raise HTTPException(503, "Inference worker is not ready", headers={"Retry-After": "5"})
+        if request.mode and worker.hum_renderer is None:
+            raise HTTPException(422, "Hum to Song is not enabled on this worker")
+        if request.adapter and (
+                settings.kto_adapter_path is None or request.adapter not in worker.pipeline.ready_adapters):
+            raise HTTPException(503, "Requested music adapter is not ready", headers={"Retry-After": "5"})
         if request.lyric_timestamps and not settings.lyric_align:
             raise HTTPException(400, "Lyric timestamps are not enabled on this worker")
         try:
-            body = request.model_dump(exclude={"n", "stage", "lyric_timestamps"})
+            excluded = {"n", "stage", "lyric_timestamps"}
+            if request.adapter is None:
+                excluded.add("adapter")
+            if request.mode is None:
+                # Keep existing request hashes and retry behavior for ordinary song jobs.
+                excluded.update(("mode", "theme_abc"))
+            body = request.model_dump(exclude=excluded, exclude_none=request.mode is not None)
             if request.stage == "plan":
                 body["stage"] = "plan"
             if request.lyric_timestamps:

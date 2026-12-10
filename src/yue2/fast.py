@@ -238,9 +238,11 @@ class _Worker:
         self.finalizer = weakref.finalize(self, _stop_process, self.process)
         self.reader = threading.Thread(target=self._read, name="yue2-vllm-events", daemon=True)
         self.reader.start()
+        kto_path = getattr(pipe, "kto_adapter_path", None)
         self._send({"model_dir": str(pipe.model_dir), "device": str(pipe.device),
                     "gpu_memory_utilization": getattr(
                         pipe, "vllm_gpu_memory_utilization", .3),
+                    "kto_path": str(kto_path) if kto_path else None,
                     "max_num_seqs": getattr(pipe, "vllm_max_num_seqs", 1),
                     "max_num_batched_tokens": getattr(
                         pipe, "vllm_max_num_batched_tokens", 8192)})
@@ -253,6 +255,7 @@ class _Worker:
             details = self._details()
             self.close()
             raise RuntimeError(f"vLLM worker failed during startup: {event['error']}\n{details}")
+        self.adapters = tuple(event.get("adapters", ()))
 
     def _send(self, value):
         with self.write_lock:
@@ -369,7 +372,7 @@ def close_vllm(pipe):
 
 
 def generate_vllm(pipe, prefix, sampling, seed, phase, negative=None, cfg_scale=1.,
-                  legacy_off=False, cancelled=None, on_token=None):
+                  legacy_off=False, cancelled=None, on_token=None, adapter=None):
     if phase not in {"abc", "semantic"}:
         raise ValueError("phase must be abc or semantic")
     if len(prefix) + sampling.max_tokens > CONTEXT:
@@ -383,6 +386,8 @@ def generate_vllm(pipe, prefix, sampling, seed, phase, negative=None, cfg_scale=
         reason = "vllm_requires_cuda"
     elif pipe.quantization != "none":
         reason = "experimental_fp8_uses_torch"
+    if adapter and (adapter != "kto" or phase != "semantic" or reason):
+        raise ValueError("KTO is supported only for native vLLM semantic generation")
     if reason:
         from .sampling import generate_tokens
         ids, timing, truncated = generate_tokens(pipe._load_model(), prefix, sampling, seed, phase,
@@ -393,7 +398,8 @@ def generate_vllm(pipe, prefix, sampling, seed, phase, negative=None, cfg_scale=
     if cancelled is not None and cancelled():
         raise InterruptedError("Cancelled before vLLM load")
     payload = {"prefix": list(prefix), "sampling": dataclasses.asdict(sampling),
-               "seed": seed, "phase": phase, "stream_tokens": on_token is not None}
+               "seed": seed, "phase": phase, "stream_tokens": on_token is not None,
+               "adapter": adapter}
     worker = _ensure_vllm(pipe)
     try:
         return worker.request(payload, cancelled, on_token)
@@ -426,14 +432,23 @@ async def _worker_main():
     max_num_seqs = int(setup["max_num_seqs"])
     max_num_batched_tokens = int(setup["max_num_batched_tokens"])
     gpu_memory_utilization = float(setup["gpu_memory_utilization"])
+    kto_path = setup.get("kto_path")
+    lora_options = dict(enable_lora=True, max_loras=1, max_lora_rank=16) if kto_path else {}
     load_start = time.perf_counter()
     args = AsyncEngineArgs(model=str(derived), skip_tokenizer_init=True, dtype="bfloat16",
                            max_model_len=CONTEXT, max_num_seqs=max_num_seqs,
                            max_num_batched_tokens=max_num_batched_tokens,
                            enable_chunked_prefill=True, enable_prefix_caching=True,
                            gpu_memory_utilization=gpu_memory_utilization,
-                           logits_processors=["yue2.fast:WindowedPenalty"], disable_log_stats=True)
+                           logits_processors=["yue2.fast:WindowedPenalty"], disable_log_stats=True,
+                           **lora_options)
     engine = AsyncLLM.from_engine_args(args)
+    kto = None
+    if kto_path:
+        from vllm.lora.request import LoRARequest
+        kto = LoRARequest("kto", 1, kto_path)
+        if not await engine.add_lora(kto):
+            raise RuntimeError("Failed to preload the KTO adapter")
     load_seconds = time.perf_counter() - load_start
     load_lock = asyncio.Lock()
     tasks = {}
@@ -452,7 +467,11 @@ async def _worker_main():
                        allowed_token_ids=allowed, detokenize=False,
                        extra_args={PENALTY: sampling.repetition_penalty, WINDOW: sampling.penalty_window})
             start, first, output, sent = time.perf_counter(), None, None, 0
-            async for result in engine.generate({"prompt_token_ids": request["prefix"]}, params, request_id):
+            adapter = request.get("adapter")
+            if adapter and (adapter != "kto" or abc or kto is None):
+                raise ValueError("KTO is unavailable for this request")
+            async for result in engine.generate({"prompt_token_ids": request["prefix"]}, params, request_id,
+                                               lora_request=kto if adapter else None):
                 output = result.outputs[0]
                 if output.token_ids and first is None:
                     first = time.perf_counter() - start
@@ -475,6 +494,8 @@ async def _worker_main():
                        "output_tokens": count, "content_tokens": len(ids), "output_tps": count / elapsed,
                        "prefix_tokens": len(request["prefix"]), "cfg_branches": 1,
                        "backend_actual": "vllm", "backend_requested": "vllm",
+                       "adapter": adapter, "engine_pid": os.getpid(),
+                       "ar_start": start, "ar_end": start + elapsed,
                        "engine_load_seconds": request_load_seconds,
                        "gpu_memory_utilization": gpu_memory_utilization,
                        "ar_derivation_identity": derived.name, "max_num_seqs": max_num_seqs,
@@ -487,7 +508,8 @@ async def _worker_main():
         finally:
             tasks.pop(request_id, None)
 
-    _emit({"event": "ready", "max_num_seqs": max_num_seqs,
+    _emit({"event": "ready", "adapters": ["kto"] if kto is not None else [],
+           "max_num_seqs": max_num_seqs,
            "max_num_batched_tokens": max_num_batched_tokens,
            "gpu_memory_utilization": gpu_memory_utilization})
     try:
