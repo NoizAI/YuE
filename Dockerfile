@@ -1,5 +1,6 @@
 # Linux/amd64 + CUDA 12.8 for RTX 5090. Weights use a mounted cache.
-FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04
+ARG YUE2_RUNTIME_BASE=yue2-runtime
+FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04 AS yue2-runtime
 COPY --from=ghcr.io/astral-sh/uv:0.8.22 /uv /usr/local/bin/uv
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
@@ -26,3 +27,12 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15m --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=4)"
 CMD ["yue2-serve"]
+
+# A previous immutable runtime image can be reused when its application source is identical.
+FROM ${YUE2_RUNTIME_BASE}
+# Triton compiles native helpers during vLLM warmup on a cold GPU cache.
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential python3-dev ninja-build \
+    && rm -rf /var/lib/apt/lists/*
+USER yue2
