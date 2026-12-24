@@ -180,9 +180,23 @@ class Candidates:
             sid = x["source_id"]
             if sid in self.busy or pool.lang[x["language"]] >= 400 or x["pop"] and pool.pop >= 350:
                 continue
-            rank = cost + .35*self.tried[sid] + .8*pool.used[sid] + pool.lang[x["language"]]/500
+            rank = cost + .08*self.tried[sid] + .8*pool.used[sid] + pool.lang[x["language"]]/500
+            if b == "45" and x["n_lines"] > 9:
+                continue
+            if b == "270" and (x["n_lines"] < 28 or x["seconds"] < 200):
+                continue
             if rank < best:
                 best, item = rank, x
+        if item is None:
+            # Fallback without strict length filter if a bucket's curated pool is exhausted
+            for cost, i in self.order[b]:
+                x = self.items[i]
+                sid = x["source_id"]
+                if sid in self.busy or pool.lang[x["language"]] >= 400 or x["pop"] and pool.pop >= 350:
+                    continue
+                rank = cost + .08*self.tried[sid] + .8*pool.used[sid] + pool.lang[x["language"]]/500
+                if rank < best:
+                    best, item = rank, x
         if item is None:
             raise RuntimeError("no eligible real requests")
         sid = item["source_id"]
@@ -218,19 +232,10 @@ def pool1():
             width = min(20, max(4, 3*pool.remaining))
             assigned = Counter(b for _, b in pending.values())
             open_keys = list(needs)
-            rr = 0
             while len(pending) < width:
-                # Cycle proportionally across all open buckets instead of starving on lead
-                chosen = None
-                for offset in range(len(open_keys)):
-                    k = open_keys[(rr + offset) % len(open_keys)]
-                    if assigned[k] < max(2, 2*needs[k]):
-                        chosen = k
-                        rr = (rr + offset + 1) % len(open_keys)
-                        break
-                b = chosen or open_keys[rr % len(open_keys)]
-                if chosen is None:
-                    rr = (rr + 1) % len(open_keys)
+                # Deficit-proportional scheduling: always serve the open bucket
+                # with the lowest (in-flight / remaining_need) ratio so no tail starves.
+                b = min(open_keys, key=lambda k: (assigned[k] / max(1, needs[k]), assigned[k], -needs[k]))
                 p = stream.next(b)
                 pending[workers.submit(native, p, pipe)] = (stream.issued, b)
                 assigned[b] += 1
