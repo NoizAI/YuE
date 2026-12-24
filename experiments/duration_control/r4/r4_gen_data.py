@@ -148,7 +148,10 @@ class Candidates:
     """Schedule by lyric length, actual track duration, diversity and underfilled bins."""
     def __init__(self, pool):
         self.pool = pool
-        self.issued = pool.attempts
+        self.issued = max(
+            [pool.attempts]
+            + [int(s.split("-")[-1]) for s in pool.seen if s.startswith("native-") and s.split("-")[-1].isdigit()]
+        )
         self.items = list(rows(DATA/"curated_catalog.jsonl"))
         random.Random(SEED).shuffle(self.items)
         self.tried = Counter()
