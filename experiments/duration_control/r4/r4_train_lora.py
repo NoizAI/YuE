@@ -20,7 +20,7 @@ from types import MethodType
 import re
 from plan_model import TARGET, YuE2ForCausalLM, LoraConfig, TaskType, get_peft_model
 
-LR, BETA, PACK, CHUNK, CKPT_LAYERS = 5e-5, .05, 8192, 512, 0
+LR, BETA, PACK, CHUNK, CKPT_LAYERS = 5e-5, .05, 8192, 512, 8
 pm.PACK = PACK
 
 
