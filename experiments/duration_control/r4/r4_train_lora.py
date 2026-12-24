@@ -240,7 +240,7 @@ def parity_songs():
 def parity():
     from torch._dynamo.utils import counters
     samples = parity_songs()
-    pair = [x for _, x in samples[:2]]
+    pair = [x for _, x in samples]
     net, model, params, audit = init()
     model.eval()
     b = pack(pair).cuda()
@@ -253,7 +253,8 @@ def parity():
         kl = stats[5].item()/b.counts[0]
         ref = 0.
         with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-            for x, w, _, _ in pair:
+            offset = 0
+            for x, w, kinds, kl_mask in pair:
                 ids, weights = torch.from_numpy(x).cuda(), torch.from_numpy(w).cuda()
                 logits = model(input_ids=ids[None], use_cache=False).logits[0, :-1].float()
                 with net.disable_adapter():
@@ -261,7 +262,16 @@ def parity():
                 ce = F.cross_entropy(logits, ids[1:], reduction="none")
                 q = base.log_softmax(-1)
                 k = (q.exp()*(q-logits.log_softmax(-1))).sum(-1)
-                ref += (ce*weights[1:] + BETA*k*(weights[1:] == 1)).sum().item()
+                expected = (ce*weights[1:] + BETA*k*torch.from_numpy(kl_mask[1:]).cuda()).sum().item()
+                ref += expected
+                one = pack([(x, w, kinds, kl_mask)]).cuda()
+                single = pm.hidden(model, one)
+                segment = states[:, offset:offset+one.n]
+                print("packing", one.n, "max_state_diff", (single-segment).abs().max().item(),
+                      "CE", expected/one.denominator,
+                      objective(model, segment, ref_states[:, offset:offset+one.n], one)[0].item()/one.denominator,
+                      flush=True)
+                offset += one.n
                 del logits, base, q
         ref /= b.denominator
         n = len(pair[0][0])
@@ -275,7 +285,7 @@ def parity():
         b.ids = original
         assert max(diffs) == 0 and init_diff < 1e-3 and abs(kl) < 1e-6 and abs(ref-packed) < 1e-3, (
             diffs, init_diff, kl, ref, packed)
-    full = pack([x for _, x in samples]).cuda()
+    full = b
     assert full.n == PACK
     model.train()
     opt = torch.optim.AdamW(params, lr=LR, weight_decay=.01, fused=True)

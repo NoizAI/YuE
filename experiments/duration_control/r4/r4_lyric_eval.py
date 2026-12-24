@@ -4,7 +4,7 @@ import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from statistics import fmean
 
-from r4_common import OUT, PROMPTS, R2, Progress, read, save, utc
+from r4_common import DATA, OUT, PROMPTS, R2, Progress, read, save, utc
 from r4_eval import BASE, T3, audit, markdown
 
 ARMS = {"T0": R2, "Base-Guard-v2": R2, "R3-LoRA-T3": R2.parent/"r3", BASE: OUT, T3: OUT}
@@ -48,7 +48,7 @@ def run():
     progress = Progress("lyric_eval", 60)
     asr = pipeline("automatic-speech-recognition", model=MODEL, device=0, dtype=torch.float16,
                    chunk_length_s=30, batch_size=8)
-    path = OUT/"lyric_partial.json"
+    path = DATA/"lyric_partial.json"
     scores = read(path) if path.exists() else {}
     with ThreadPoolExecutor(3) as decode:
         for arm, folder in ARMS.items():

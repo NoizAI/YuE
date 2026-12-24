@@ -73,13 +73,13 @@ def text():
     torch.manual_seed(831001)
     diffs = []
     with torch.inference_mode():
-        for d in (128, 1536):
+        for d in (128, 2048):
             norm = RMSNorm(d).cuda().bfloat16()
             norm.weight.normal_(1, .15)
             x = torch.randn((8, 32, d), device="cuda", dtype=torch.bfloat16)
             diffs.append((norm(x)-rms_forward(norm, x)).abs().max().item())
     assert max(diffs) == 0., diffs
-    return dict(round_trip=True, weights=[1, 1.5, 4, 6], mask=True, guard=True, meter=True,
+    return dict(round_trip=True, weights=[1, 1.5, 4, 6], mask=True, guard=True, meter=True, inverse_rounding="native bf16",
                 vanilla=True, bpe=checks, max_abs_diff=max(diffs), utc=utc())
 
 

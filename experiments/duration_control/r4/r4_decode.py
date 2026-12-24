@@ -123,7 +123,13 @@ def symbolic_batch(model, prompts, mode, progress, use_section_guard=True):
 
 def rms_forward(self, x):
     from torch.nn import functional as F
-    return F.rms_norm(x, (x.shape[-1],), None, self.eps) * self.weight
+    import torch
+    # torch's fused kernel rounds after x * inv. YuE2 rounds inv before the
+    # product. Repair disagreements on device before applying the learned gain.
+    fused = F.rms_norm(x, (x.shape[-1],), None, self.eps)
+    inv = torch.rsqrt(x.float().square().mean(-1, keepdim=True) + self.eps)
+    rounded = x * inv.to(x.dtype)
+    return torch.where(fused == rounded, fused, rounded) * self.weight
 
 
 def patch_norm(model):

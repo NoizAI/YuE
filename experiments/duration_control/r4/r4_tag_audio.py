@@ -92,7 +92,8 @@ def smoke():
     import transformers
     assert transformers.__version__ == "4.57.6"
     from itertools import islice
-    songs = list(islice(eligible(ROOT/"data_prep/audio"), 2))
+    folder = ROOT/"data_prep/audio"
+    songs = list(islice((m for m in eligible(folder) if (folder/(m["id"]+".flac")).is_file()), 2))
     tagger = Tagger()
     start = time.monotonic()
     answers = tagger.infer([waveform(x) for x in songs])
