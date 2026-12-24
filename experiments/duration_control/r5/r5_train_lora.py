@@ -122,14 +122,22 @@ def windows(packs, target):
     return [packs[a:b] for a, b in zip(bounds, bounds[1:])]
 
 
-def reference(net, model, batch, beta):
+def reference(net, model, batch, beta, compiled=None, ckpt_layers=12):
     if beta == 0:
         return None
     import torch
     import plan_model as pm
 
-    with torch.no_grad(), net.disable_adapter():
-        return pm.hidden(model, batch)[0, :-1].index_select(0, batch.idx)
+    training = model.training
+    if training:
+        from r4_train_lora import train_forward
+        pm.set_compiled(model, None)
+    try:
+        with torch.no_grad(), net.disable_adapter():
+            return pm.hidden(model, batch)[0, :-1].index_select(0, batch.idx)
+    finally:
+        if training:
+            train_forward(model, compiled, ckpt_layers)
 
 
 def objective(model, states, ref_states, batch, beta, chunk, window_weight=None):
@@ -281,7 +289,7 @@ def train(args):
                 tokens = sum(b.n for b in group)
                 for cpu in group:
                     b = cpu.cuda()
-                    ref = reference(net, model, b, args.beta)
+                    ref = reference(net, model, b, args.beta, compiled, args.ckpt_layers)
                     loss += objective(model, pm.hidden(model, b), ref, b, args.beta,
                                       args.chunk, denominator)[0]
                     del ref
@@ -312,7 +320,7 @@ def train(args):
                 checkpoint(net, epoch, args)
             summary["validation"].append(dict(epoch=epoch, step=step, **metrics))
             save(out / "training.json", summary)
-            progress.update(step, validation=metrics)
+            progress.update(step, operation="validation", validation=metrics, **metrics)
         assert step == steps
         summary["finished"] = utc()
         save(out / "training.json", summary)
@@ -320,6 +328,11 @@ def train(args):
 
 
 def self_test(args):
+    import sys
+    from contextlib import contextmanager
+    from importlib.util import find_spec
+    from unittest.mock import MagicMock, patch
+
     import torch
 
     weights = parse_weights(args.weights)
@@ -327,7 +340,15 @@ def self_test(args):
     original = [0, 1, 1.5, 4, 6, 0]
     assert weight_map(original, kinds, weights) == [0., *weights, 0.]
     assert weight_map(original, kinds, weights, True) == [0., 1., 1., 1., 1., 0.]
-    cfg = lora_config(args.rank, args.alpha, args.dropout)
+    # The CPU-only test also runs without PEFT or a CUDA varlen kernel.
+    pm = MagicMock()
+    pm.LoraConfig = SimpleNamespace
+    if find_spec("peft") is None:
+        print("CPU self-test using a mock LoRA config constructor (PEFT unavailable)")
+        with patch.dict(sys.modules, plan_model=pm):
+            cfg = lora_config(args.rank, args.alpha, args.dropout)
+    else:
+        cfg = lora_config(args.rank, args.alpha, args.dropout)
     assert (cfg.r, cfg.lora_alpha, cfg.lora_dropout) == (args.rank, args.alpha, args.dropout)
     assert reference(None, None, None, 0.) is None
     head = torch.nn.Linear(2, 2, bias=False).requires_grad_(False)
@@ -341,7 +362,62 @@ def self_test(args):
     assert len(calls) == 2 and stats[5].item() == 0.
     assert math.isclose(stats[0].item(), math.log(2) + 2*math.log(4/3), rel_tol=1e-6)
     torch.testing.assert_close(states.grad[0], torch.tensor([[-1/6, 1/6], [1/6, -1/6], [0., 0.]]))
-    print("PASS weights, replay, zero-beta CE and gradient, LoRA configuration")
+    events = []
+    compiled = object()
+    model.training = True
+    model.model = SimpleNamespace(layers=[SimpleNamespace(), SimpleNamespace()])
+    batch.kl_mask = torch.tensor([False, True])
+
+    @contextmanager
+    def disable_adapter():
+        assert not torch.is_grad_enabled()
+        events.append("off")
+        try:
+            yield
+        finally:
+            events.append("on")
+
+    net = SimpleNamespace(disable_adapter=disable_adapter)
+
+    def toggle(m, f):
+        assert m is model
+        events.append(f)
+
+    pm.set_compiled.side_effect = toggle
+    pm.hidden.return_value = torch.tensor([[[3., 0.], [0., 0.], [0., 0.]]])
+    with patch.dict(sys.modules, plan_model=pm):
+        import r4_train_lora
+        with patch.object(r4_train_lora, "pm", pm):
+            assert reference(net, model, batch, 0., compiled, 1) is None and not events
+            ref = reference(net, model, batch, .05, compiled, 1)
+            assert events == [None, "off", "on", compiled]
+            assert hasattr(model.model.layers[0], "forward") and not hasattr(model.model.layers[1], "forward")
+            events.clear()
+            pm.hidden.side_effect = RuntimeError("reference failure")
+            try:
+                reference(net, model, batch, .05, compiled, 1)
+            except RuntimeError as exc:
+                assert str(exc) == "reference failure"
+            else:
+                raise AssertionError("lost reference failure")
+            assert events == [None, "off", "on", compiled]
+            pm.hidden.side_effect = None
+            events.clear()
+            model.training = False
+            torch.testing.assert_close(reference(net, model, batch, .05), ref)
+            assert events == ["off", "on"]
+
+    states.grad = None
+    stats = objective(model, states, ref, batch, .05, 1, 3.)
+    # Only the second token contributes KL, from uniform to (1/4, 3/4).
+    kl = .5 * math.log(4/3)
+    ce = math.log(2) + 2 * math.log(4/3)
+    assert math.isclose(stats[5].item(), kl, rel_tol=1e-6)
+    assert math.isclose(stats[0].item(), ce + .05 * kl, rel_tol=1e-6)
+    grad = 1/6 - .05/12
+    torch.testing.assert_close(states.grad[0], torch.tensor([[-1/6, 1/6], [grad, -grad], [0., 0.]]))
+    print("PASS weights, replay, LoRA arguments, beta=0.0 bypass, beta=0.05 KL, "
+          "gradients, compile/adapter ordering, exception restoration and eval")
 
 
 def parse_args(argv=None):

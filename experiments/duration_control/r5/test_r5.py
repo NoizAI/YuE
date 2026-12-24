@@ -103,7 +103,8 @@ class OfflineTest(unittest.TestCase):
         legacy = common.OUT / "import"
         legacy.mkdir()
         parents = [dict(id=f"p{i}", source_id=f"src{i}", artists=[f"singer{i}"], lyrics=f"item{i}",
-                        pool=1, replay=False, style="folk", bucket=str(common.BUCKETS[i % 6]),
+                        pool=1, replay=False, style="folk", language="English",
+                        stripped_abc="% verse\nV: Vocal\nC16|", bucket=str(common.BUCKETS[i % 6]),
                         zero_prefix=True, roundtrip=True) for i in range(30)]
         def pair(parent):
             return [{**parent, "pool": 2, "parent": parent["id"], "direction": direction,

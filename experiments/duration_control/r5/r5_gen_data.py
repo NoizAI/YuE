@@ -7,6 +7,7 @@ import time
 from collections import Counter, defaultdict
 from concurrent.futures import FIRST_COMPLETED, wait
 from pathlib import Path
+from statistics import fmean
 
 from r5_common import (BUCKETS, DATA, SEED, Progress, components, exclusions, leaked, rows,
                        save, shard_dir, utc, write_rows)
@@ -15,6 +16,7 @@ from r2_prompts import key
 # The R4 acceptance path is independent of its filesystem layout. screen() runs
 # rejection, clock annotation, roundtrip verification and the closing(0) check.
 from r4_gen_data import Pool as Journal, option, screen
+from r4_guard import SUNG
 
 LIMIT = 1000
 POOL2_LIMIT = 900
@@ -247,6 +249,83 @@ def pool2(shard):
     pool.finish()
 
 
+# Same vocal line and bar boundaries as r4_eval.audit. Ignore the instrument
+# voice, but retain section changes between successive vocal lines.
+VOCAL_EVENTS = re.compile(r"^% +([A-Za-z-]+)|^V: Vocal\n(?:(?:M|K):[^\n]+\n)*([^\n]+)", re.M)
+
+
+def vocal_quality(stripped_abc):
+    bars = []
+    sung = False
+    run = longest = 0
+    for event in VOCAL_EVENTS.finditer(stripped_abc):
+        section, line = event.groups()
+        if section:
+            sung = section.casefold().replace("prechorus", "pre-chorus") in SUNG
+            run = 0
+            continue
+        for raw in line.rstrip("|").split("|"):
+            bar = raw.strip()
+            count = int(bar[1]) if re.fullmatch(r"Z[2-4]", bar) else 1
+            if count > 1:
+                bars.extend(["Z"] * count)
+            else:
+                bars.append(bar)
+            # Only pitch letters outside quotes count. Durations, ties, x/X
+            # and z/Z cannot satisfy this test.
+            if sung and not re.search(r"[A-Ga-g]", re.sub(r'"[^"]*"', "", bar)):
+                run += count
+                longest = max(longest, run)
+            else:
+                run = 0
+    return dict(motif_repetition=(len(bars) - len(set(bars))) / len(bars) if bars else None,
+                max_consec_sung_rest=longest)
+
+
+def filter_pools(items, pool1_only, directions, max_mrep, max_sung_rest):
+    allowed = {d.strip() for d in directions.split(",")}
+    if not allowed <= {"compressed", "stretched"}:
+        raise ValueError(f"invalid Pool 2 directions {directions!r}")
+    if max_mrep is not None and not 0 <= max_mrep <= 1:
+        raise ValueError("expected motif repetition threshold in [0, 1]")
+    if max_sung_rest is not None and max_sung_rest < 0:
+        raise ValueError("negative rest threshold")
+    counts = dict(pool1_kept=0, pool2_raw=0, pool2_kept=0, pool2_dropped_direction=0,
+                  pool2_dropped_mrep=0, pool2_dropped_sung_rest=0)
+    pool1, before, after, kept = [], [], [], []
+    for r in items:
+        quality = vocal_quality(r["stripped_abc"])
+        rep = quality["motif_repetition"]
+        if r["pool"] == 1:
+            counts["pool1_kept"] += 1
+            pool1.append(rep)
+            kept.append(r)
+            continue
+        counts["pool2_raw"] += 1
+        before.append(rep)
+        # Attribute each rejection to exactly one filter in CLI priority order.
+        if pool1_only or r["direction"] not in allowed:
+            counts["pool2_dropped_direction"] += 1
+        elif max_mrep is not None and rep is None:
+            raise ValueError(f"missing vocal bars in accepted Pool 2 row {r['id']}")
+        elif max_mrep is not None and rep > max_mrep:
+            counts["pool2_dropped_mrep"] += 1
+        elif max_sung_rest is not None and quality["max_consec_sung_rest"] > max_sung_rest:
+            counts["pool2_dropped_sung_rest"] += 1
+        else:
+            counts["pool2_kept"] += 1
+            after.append(rep)
+            kept.append(r)
+
+    def mean(values):
+        valid = [x for x in values if x is not None]
+        return fmean(valid) if valid else None
+
+    counts.update(pool1_mean_mrep=mean(pool1), pool2_mean_mrep_before=mean(before),
+                  pool2_mean_mrep_after=mean(after))
+    return kept, counts
+
+
 def validate_pairs(children, parents):
     directions = defaultdict(list)
     for child in children:
@@ -334,21 +413,61 @@ def split(items, val_size=320, replay_ratio=.35):
     train, val = [], []
     for i, group in enumerate(groups):
         (val if i in held else train).extend(group)
-    replay = rng.sample([r for r in train if r["pool"] == 1], round(replay_ratio * len(train)))
-    train.extend({**r, "id": r["id"] + "-replay", "parent": r["id"], "replay": True}
-                 for r in replay)
-    rng.shuffle(train)
+    add_replay(train, replay_ratio, rng)
     rng.shuffle(val)
     return train, val
 
 
-def merge_split(num_shards=4, r4_import_dir=None, val_size=320, replay_ratio=.35):
+def add_replay(train, replay_ratio, rng):
+    replay = rng.sample([r for r in train if r["pool"] == 1], round(replay_ratio * len(train)))
+    train.extend({**r, "id": r["id"] + "-replay", "parent": r["id"], "replay": True}
+                 for r in replay)
+    rng.shuffle(train)
+
+
+def fixed_split(items, raw, val_ids_file, replay_ratio):
+    """Freeze validation rows and order, removing their whole components from training."""
+    val = list(rows(val_ids_file))
+    if not val or not 0 <= replay_ratio <= 1:
+        raise ValueError("empty validation file or invalid replay ratio")
+    def ids(row):
+        return {str(row[k]) for k in ("source_id", "id", "parent") if row.get(k) is not None}
+
+    reserved = set()
+    for row in val:
+        keys = ids(row)
+        if not keys:
+            raise ValueError("validation entry has no source_id, id or parent")
+        reserved.update(keys)
+    held = {r["id"] for group in components(raw, identities)
+            if any(reserved.intersection(ids(r)) for r in group) for r in group}
+    train = [r for r in items if r["id"] not in held]
+    # An existing val.jsonl fixes both membership and order, even for Pool 2
+    # probes in the Pool 1 ablation. ID-only selectors reserve whole components.
+    if not any("stripped_abc" in r for r in val):
+        val = [r for r in items if r["id"] in held]
+    elif not all("stripped_abc" in r and r.get("id") in held for r in val):
+        raise ValueError("incomplete or unknown rows in frozen validation file")
+    if not train or not val:
+        raise ValueError("validation selectors must leave nonempty training and validation sets")
+    add_replay(train, replay_ratio, random.Random(SEED + 3))
+    return train, val
+
+
+def merge_split(num_shards=4, r4_import_dir=None, val_size=320, replay_ratio=.35,
+                out_dir=None, pool1_only=False, pool2_max_mrep=None, pool2_max_sung_rest=None,
+                pool2_directions="compressed,stretched", val_ids_file=None):
     folders = [shard_dir(k) for k in range(num_shards)]
     if r4_import_dir is not None and Path(r4_import_dir).exists():
         folders.append(Path(r4_import_dir))
-    items, inputs = merge_inputs(folders)
-    assert all(not r["replay"] for r in items)
-    train, val = split(items, val_size, replay_ratio)
+    raw, inputs = merge_inputs(folders)
+    assert all(not r["replay"] for r in raw)
+    items, counts = filter_pools(raw, pool1_only, pool2_directions,
+                                 pool2_max_mrep, pool2_max_sung_rest)
+    if val_ids_file is None:
+        train, val = split(items, val_size, replay_ratio)
+    else:
+        train, val = fixed_split(items, raw, val_ids_file, replay_ratio)
     assert not {t for r in train for t in identities(r)}.intersection(t for r in val for t in identities(r))
     blocked = exclusions()
     combined = train + val
@@ -356,10 +475,16 @@ def merge_split(num_shards=4, r4_import_dir=None, val_size=320, replay_ratio=.35
     assert all(r["roundtrip"] is True and not leaked(r, blocked) for r in combined)
     n_replay = sum(r["replay"] for r in train)
     assert n_replay == round(replay_ratio * (len(train) - n_replay))
-    DATA.mkdir(parents=True, exist_ok=True)
+    out_dir = Path(out_dir) if out_dir is not None else DATA
+    out_dir.mkdir(parents=True, exist_ok=True)
     for name, part in (("train", train), ("val", val)):
-        write_rows(DATA / (name + ".jsonl"), part)
-    summary = dict(inputs=inputs, accepted=len(items), train=len(train), val=len(val), seed=SEED,
+        write_rows(out_dir / (name + ".jsonl"), part)
+    summary = dict(inputs=inputs, **counts,
+                   bad_lang_dropped=sum(x["dropped_bad_lang_parents"] for x in inputs),
+                   pool1_only=pool1_only, pool2_directions=pool2_directions,
+                   pool2_max_mrep=pool2_max_mrep, pool2_max_sung_rest=pool2_max_sung_rest,
+                   val_ids_file=str(val_ids_file) if val_ids_file else None,
+                   accepted=len(items), train=len(train), val=len(val), seed=SEED,
                    train_conditioned=len(train)-n_replay, replay=n_replay, replay_ratio=replay_ratio,
                    zero_leakage=True, roundtrip_rate=1., identity_overlap=0,
                    exclusions=dict(artists=205, songs=299, panel=36), label="round(T_abc)",
@@ -367,7 +492,7 @@ def merge_split(num_shards=4, r4_import_dir=None, val_size=320, replay_ratio=.35
                    zero_prefixes=Counter(r["bucket"] for r in val if r["zero_prefix"]),
                    train_buckets=Counter(r["bucket"] for r in train if not r["replay"]),
                    intervals=BANDS, finished=utc())
-    save(DATA / "data_summary.json", summary)
+    save(out_dir / "data_summary.json", summary)
     return summary
 
 
@@ -381,6 +506,12 @@ if __name__ == "__main__":
     merge.add_argument("--r4-import-dir", type=Path)
     merge.add_argument("--val-size", type=int, default=320)
     merge.add_argument("--replay-ratio", type=float, default=.35)
+    merge.add_argument("--out-dir", type=Path, default=DATA)
+    merge.add_argument("--pool1-only", action="store_true")
+    merge.add_argument("--pool2-max-mrep", type=float)
+    merge.add_argument("--pool2-max-sung-rest", type=int)
+    merge.add_argument("--pool2-directions", default="compressed,stretched")
+    merge.add_argument("--val-ids-file", type=Path, help="Freeze existing val.jsonl and exclude its components")
     opts = vars(parser.parse_args())
     {"pool1": pool1, "pool2": pool2, "finalize_pool1": finalize_pool1,
      "merge_split": merge_split}[opts.pop("command")](**opts)
