@@ -8,7 +8,7 @@ def rejection(row):
         return "silence"
     if row["both_rest"] > .08:
         return "both_rest"
-    if not row["seen_outro"]:
+    if not row["seen_outro"] and not (30 <= row["T_abc"] < 60):
         return "no_outro"
     if row["terminal_empty_bars"] > 4:
         return "terminal_empty_bars"
