@@ -207,6 +207,9 @@ def objective(model, states, ref_states, batch, window_weight=None):
 def init():
     assert torch.cuda.device_count() == 1 and torch.cuda.is_bf16_supported()
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
+    # cuBLAS chose different K/V projection reductions at 936 and 8192
+    # tokens on this 5090. cuBLASLt keeps the BF16 path invariant to packing.
+    torch.backends.cuda.preferred_blas_library("cublaslt")
     torch.manual_seed(SEED)
     random.seed(SEED)
     np.random.seed(SEED)
@@ -253,8 +256,7 @@ def parity():
         kl = stats[5].item()/b.counts[0]
         ref = 0.
         with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-            offset = 0
-            for x, w, kinds, kl_mask in pair:
+            for x, w, _, kl_mask in pair:
                 ids, weights = torch.from_numpy(x).cuda(), torch.from_numpy(w).cuda()
                 logits = model(input_ids=ids[None], use_cache=False).logits[0, :-1].float()
                 with net.disable_adapter():
@@ -264,14 +266,6 @@ def parity():
                 k = (q.exp()*(q-logits.log_softmax(-1))).sum(-1)
                 expected = (ce*weights[1:] + BETA*k*torch.from_numpy(kl_mask[1:]).cuda()).sum().item()
                 ref += expected
-                one = pack([(x, w, kinds, kl_mask)]).cuda()
-                single = pm.hidden(model, one)
-                segment = states[:, offset:offset+one.n]
-                print("packing", one.n, "max_state_diff", (single-segment).abs().max().item(),
-                      "CE", expected/one.denominator,
-                      objective(model, segment, ref_states[:, offset:offset+one.n], one)[0].item()/one.denominator,
-                      flush=True)
-                offset += one.n
                 del logits, base, q
         ref /= b.denominator
         n = len(pair[0][0])
@@ -317,7 +311,7 @@ def parity():
     pm.set_compiled(model, None)
     model.eval()
     drift = (reference(net, model, b)-ref_states).abs().max().item()
-    result = dict(packed=packed, unpacked=ref, loss_diff=abs(ref-packed), kl_at_init=kl,
+    result = dict(blas="cublaslt", packed=packed, unpacked=ref, loss_diff=abs(ref-packed), kl_at_init=kl,
                   ids=[sid for sid, _ in samples], ref_max_abs_diff=max(init_diff, drift),
                   cross_song_isolation=max(diffs), bidirectional=diffs, n_tokens=full.n,
                   type_counts=full.counts, weight_sum=full.denominator, chunk=CHUNK,

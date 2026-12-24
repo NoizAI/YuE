@@ -58,8 +58,10 @@ class Tagger:
             MODEL, dtype=torch.bfloat16, device_map={"": 0}).eval()
         info = xgr.TokenizerInfo.from_huggingface(tok, vocab_size=self.net.config.text_config.vocab_size,
                                                   stop_token_ids=tok.eos_token_id)
-        tags = [f'"{field}":"[A-Za-z][A-Za-z &+,/-]{{0,{n}}}"'
-                for field, n in zip(FIELDS, (28, 27, 20, 44, 36))]
+        # Bound the number of terms rather than cutting off a generated word.
+        word = r"[A-Za-z][A-Za-z&+/-]{0,20}"
+        tags = [f'"{field}":"{word}([, ]{word}){{0,{n}}}"'
+                for field, n in zip(FIELDS, (4, 3, 3, 6, 5))]
         pattern = (r'\{' + ",".join(tags) + r',"bpm_est":([3-9][0-9]|1[0-9][0-9]|2[0-9][0-9])'
                    r',"meter_est":"([1-9]|1[0-9])/(2|4|8|16)"\}')
         self.grammar = xgr.GrammarCompiler(info).compile_regex(pattern)
