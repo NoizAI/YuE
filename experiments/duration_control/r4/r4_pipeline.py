@@ -46,7 +46,7 @@ def preflight(commit):
     assert text["round_trip"] and text["guard"] and text["meter"] and text["max_abs_diff"] == 0
     assert text["weights"] == [1, 1.5, 4, 6] and audio["valid"] == 2
     assert parity["loss_diff"] < 1e-3 and parity["bidirectional"] == [0.,0.]
-    assert parity["peak_vram_gib"] < 28.0 and parity["n_tokens"] == 8192 and parity["extra_graphs"] == 0
+    assert parity["peak_vram_gib"] < 26.0 and parity["n_tokens"] == 8192 and parity["extra_graphs"] == 0
     assert parity["ref_max_abs_diff"] < 1e-3 and abs(parity["kl_at_init"]) < 1e-6
     assert [parity["lora"][k] for k in ("matched_ar","matched_nar","r","lora_alpha")] == [196,0,16,32]
     assert smoke["valid"] == 3 and smoke["closed"] and len(read(PROMPTS)) == 36
