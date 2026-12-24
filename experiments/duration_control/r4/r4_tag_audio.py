@@ -20,16 +20,17 @@ QUESTION = ("Listen to this song. Describe the actual audible music with short, 
             + ", ".join(FIELDS) + ", bpm_est (integer), meter_est (fraction).")
 
 
-def eligible(folder):
+def eligible(folder, missing=None):
     blocked = exclusions()
     for path in sorted(folder.glob("*.meta.json")):
         m = read(path)
-        audio_path = Path(m.get("clip_path", ROOT/"data_prep/audio"/(m["id"]+".flac")))
-        if not audio_path.is_file():
-            continue
         if not leaked(dict(id=m["id"], artists=m["singer_ids"],
                            lyrics="\n".join(x["text"] for x in m["lrc_lines"])), blocked):
-            yield m
+            audio_path = Path(m.get("clip_path", folder/(m["id"]+".flac")))
+            if audio_path.is_file():
+                yield m
+            elif missing is not None:
+                missing.append(m)
 
 
 def waveform(meta):
@@ -114,10 +115,14 @@ def run():
     path = DATA/"audio_tags.jsonl"
     known = {str(x["id"]): x for x in rows(QQ/"train_unique.jsonl")}
     seen = {x["id"] for x in rows(path)} if path.exists() else set()
-    local = list(eligible(ROOT/"data_prep/audio"))
-    assert len(local) >= 1000, len(local)
-    progress = Progress("tag_audio", len(local), initial=len(seen))
-    progress.update(phase="A", done=len(seen), operation="load_qwen_audio")
+    missing = []
+    local = list(eligible(ROOT/"data_prep/audio", missing))
+    assert len(local)+len(missing) == 2318 and len(local) >= 1000
+    progress = Progress("tag_audio", 2318, initial=len(seen))
+    save(DATA/"phase_a_inputs.json", dict(available=len(local), expected=2318,
+                                         missing_ids=[m["id"] for m in missing]))
+    progress.update(phase="A", done=len(seen), operation="load_qwen_audio",
+                    local_available=len(local), pending_recovery=len(missing))
     tagger = Tagger()
     with ThreadPoolExecutor(4) as cpu, path.open("a") as log:
         def process(songs, phase):
@@ -146,6 +151,29 @@ def run():
                 if i % 80 == 0:
                     print(utc(), phase, len(seen), "songs", round(elapsed, 2), "s", flush=True)
         process(local, "A")
+        # Pruned Phase A audio retains its original metadata and identity.
+        # Keep the roster fixed. Never substitute extra Phase B candidates.
+        if missing:
+            recovery = ROOT/"r4/phase_a"
+            recovered, unavailable = [], []
+            for m in missing:
+                full = ROOT/"data_prep/audio"/(m["id"]+".flac")
+                clip = recovery/(m["id"]+".flac")
+                if full.is_file():
+                    recovered.append(m)
+                elif (recovery/"DONE.json").exists() and clip.is_file():
+                    recovered.append(dict(m, clip_path=str(clip)))
+                else:
+                    unavailable.append(m["id"])
+            progress.update(pending_recovery=len(unavailable))
+            process(recovered, "A")
+            if unavailable:
+                progress.update(len(seen), phase="A", operation="blocked_missing_audio",
+                                pending_recovery=len(unavailable))
+                print(utc(), "Phase A missing", len(unavailable), "recordings, preserving tags", flush=True)
+                raise SystemExit(75)
+            local.extend(recovered)
+        assert len(local) == 2318
         deadline = time.monotonic()+1800
         while not (HARVEST/"DONE.json").exists():
             progress.update(operation="waiting_for_harvest", phase="B", done=len(seen))

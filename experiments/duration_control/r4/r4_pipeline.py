@@ -58,7 +58,7 @@ def preflight(commit):
 def completed(label):
     if label == "tag_audio":
         s = read(DATA/"audio_summary.json")
-        assert s["local"] >= 1000 and s["total"] >= 2000, s
+        assert s["local"] == 2318 and s["total"] == 2318+s["harvest"], s
     elif label == "tag_text":
         assert read(DATA/"catalog_summary.json")["zero_leakage"] and (DATA/"tag_samples.md").stat().st_size
     elif label in ("pool1", "pool2"):
@@ -200,6 +200,11 @@ def supervise(commit, first, previous):
             state["child_pid"] = None
             released = barrier()
             print(utc(), label, "exit", code, "release", released, flush=True)
+            if code == 75 and label == "tag_audio":
+                current = read(OUT/"progress.json")
+                publish(status="blocked", state="blocked", step=current["step"], release=released,
+                        error="Phase A audio missing. See data/phase_a_inputs.json and resume from tag_audio.")
+                return
             if code:
                 raise RuntimeError(f"{label} worker exited {code}. See pipeline.log")
             completed(label)
