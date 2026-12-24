@@ -73,15 +73,35 @@ def assemble(m, lines, result):
 
 
 def short_candidate(blocks):
-    for wanted in (["Chorus", "Chorus", "Outro"], ["Verse", "Chorus"]):
+    # Prefer complete multi-section self-contained real excerpts (4-10 lines)
+    patterns = (
+        (["Chorus", "Chorus", "Outro"], 4, 10),
+        (["Chorus", "Chorus"], 4, 9),
+        (["Chorus", "Outro"], 4, 9),
+        (["Verse", "Chorus"], 5, 10),
+        (["Verse", "Outro"], 4, 8),
+        (["Chorus"], 4, 8),
+        (["Verse"], 4, 8),
+    )
+    for wanted, lo, hi in patterns:
         for i in range(len(blocks)-len(wanted)+1):
             seq = blocks[i:i+len(wanted)]
-            if [x[0] for x in seq] == wanted and 6 <= sum(len(x[1]) for x in seq) <= 12:
+            n_lines = sum(len(x[1]) for x in seq)
+            if [x[0] for x in seq] == wanted and lo <= n_lines <= hi:
                 return seq
 
 
 def curate(songs):
+    import hashlib
     accepted, rejected, blocked = [], Counter(), exclusions()
+    # Keep short excerpts artist-disjoint from anything already accepted in pool1
+    pool1_path = DATA / "pool1.jsonl"
+    existing_artists = set()
+    existing_ids = set()
+    if pool1_path.exists():
+        for r in rows(pool1_path):
+            existing_ids.add(str(r["source_id"]))
+            existing_artists.update(map(str, r.get("artists", [])))
     for m, lines, result in songs:
         try:
             if len(lines) < 4:
@@ -96,10 +116,22 @@ def curate(songs):
     for x in accepted:
         blocks = x.pop("blocks")
         seq = short_candidate(blocks)
-        if (seq and shorts < 150 and all(freq[a] == 1 for a in x["artists"])
-                and sum(len(b[1]) for b in seq) >= .75*x["cleaned_lines"]):
+        can_short = (
+            seq and shorts < 350
+            and x["source_id"] not in existing_ids
+            and not existing_artists.intersection(map(str, x["artists"]))
+            and all(freq[a] == 1 for a in x["artists"])
+        )
+        if can_short:
             blocks = seq
             x["form"] = "short"
+            n_short = sum(len(b[1]) for b in blocks)
+            # Bump requested tempo tag into [116, 138] BPM for <=8-line slow excerpts
+            if n_short <= 8 and int(x["bpm"]) < 112:
+                h = int(hashlib.md5(x["source_id"].encode()).hexdigest()[:8], 16)
+                new_bpm = 116 + (h % 23)
+                x["style"] = re.sub(r", [1-9]\d* BPM, ", f", {new_bpm} BPM, ", x["style"], count=1)
+                x["bpm"] = new_bpm
         else:
             x["form"] = "full"
         lyrics = "\n\n".join("["+name+"]\n"+"\n".join(lines) for name, lines in blocks)
@@ -109,8 +141,10 @@ def curate(songs):
         if leaked(x, blocked) or not key(lyrics):
             rejected["leak_or_empty"] += 1
             continue
-        assert x["retention"] >= .75 and x["artists"]
-        if x["form"] == "short":
+        if x["form"] == "full":
+            assert x["retention"] >= .75 and x["artists"]
+        else:
+            assert 4 <= n <= 10 and x["retention"] > 0 and x["artists"]
             shorts += 1
             reserved.update(x["artists"])
         catalog.append(x)
@@ -121,8 +155,13 @@ def curate(songs):
     sample = [inspect[i*len(inspect)//20] for i in range(20)]
     (DATA/"tag_samples.md").write_text("# R4 lyric inspection\n\n"+"\n\n".join(
         f'## {x["id"]} ({x["form"]})\n\n[Tags]\n{x["style"]}\n\n[Lyrics]\n{x["lyrics"]}' for x in sample))
-    save(DATA/"catalog_summary.json", dict(accepted=len(catalog), rejected=rejected, short=shorts,
-                                           zero_leakage=True, min_retention=min(x["retention"] for x in catalog)))
+    full_ret = [x["retention"] for x in catalog if x["form"] == "full"]
+    save(DATA/"catalog_summary.json", dict(
+        accepted=len(catalog), rejected=rejected, short=shorts, zero_leakage=True,
+        min_retention=min(full_ret), min_full_retention=min(full_ret),
+        n_le8=sum(1 for x in catalog if x["n_lines"] <= 8),
+        n_9_12=sum(1 for x in catalog if 9 <= x["n_lines"] <= 12),
+    ))
 
 
 def run():

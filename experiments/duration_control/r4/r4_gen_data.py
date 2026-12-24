@@ -156,9 +156,15 @@ class Candidates:
         self.order = {}
         for b, lines in zip(QUOTAS, (5, 8, 12, 21, 34, 46)):
             def score(x):
-                return (abs(math.log(x["n_lines"]/lines)) + .25*abs(math.log(x["seconds"]/int(b)))
-                        + .18*x["pop"] + .16*(x["language"] in ("English", "Mandarin"))
-                        - .24*(int(b) <= 75 and (x["form"] == "short" or "Verse" not in x["structure"])))
+                s = (abs(math.log(x["n_lines"]/lines)) + .25*abs(math.log(x["seconds"]/int(b)))
+                     + .18*x["pop"] + .16*(x["language"] in ("English", "Mandarin"))
+                     - .24*(int(b) <= 75 and (x["form"] == "short" or "Verse" not in x["structure"])))
+                if b == "45":
+                    # Strongly favor short <=8-line upbeat real songs/excerpts for 30-60s
+                    s += .6*(x["n_lines"] > 8) + .4*(int(x["bpm"]) < 110) - .3*(x["form"] == "short")
+                elif b == "75":
+                    s += .35*(x["n_lines"] < 6 or x["n_lines"] > 12) - .15*(x["form"] == "short")
+                return s
             self.order[b] = sorted(((score(x), i) for i,x in enumerate(self.items)))
 
     def next(self, b):
@@ -208,8 +214,20 @@ def pool1():
             # A bounded oversubscription on the last rare bucket prevents a serial tail.
             width = min(20, max(4, 3*pool.remaining))
             assigned = Counter(b for _, b in pending.values())
+            open_keys = list(needs)
+            rr = 0
             while len(pending) < width:
-                b = next((k for k, v in needs.items() if assigned[k] < 2*v), lead)
+                # Cycle proportionally across all open buckets instead of starving on lead
+                chosen = None
+                for offset in range(len(open_keys)):
+                    k = open_keys[(rr + offset) % len(open_keys)]
+                    if assigned[k] < max(2, 2*needs[k]):
+                        chosen = k
+                        rr = (rr + offset + 1) % len(open_keys)
+                        break
+                b = chosen or open_keys[rr % len(open_keys)]
+                if chosen is None:
+                    rr = (rr + 1) % len(open_keys)
                 p = stream.next(b)
                 pending[workers.submit(native, p, pipe)] = (stream.issued, b)
                 assigned[b] += 1
