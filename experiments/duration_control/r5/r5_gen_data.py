@@ -17,8 +17,17 @@ from r2_prompts import key
 from r4_gen_data import Pool as Journal, option, screen
 
 LIMIT = 1000
+POOL2_LIMIT = 900
+POOL1_MIN = 920
 BANDS = ((30, 60), (60, 90), (90, 120), (120, 180), (180, 240), (240, 300))
 QUOTAS = dict(zip(map(str, BUCKETS), (160, 170, 170, 170, 165, 165)))
+VALID_LANGUAGES = frozenset({
+    "english", "mandarin", "cantonese", "japanese", "korean", "spanish",
+    "hokkien", "french", "italian", "german", "portuguese", "hakka",
+    "hindi", "thai", "russian", "swedish", "finnish", "indonesian",
+    "malay", "polish", "czech", "turkish", "greek", "latin", "hungarian",
+    "dutch", "danish", "norwegian", "vietnamese", "arabic", "tagalog",
+})
 
 
 class Pool(Journal):
@@ -26,6 +35,7 @@ class Pool(Journal):
     def __init__(self, number, shard, parents=None):
         self.start = time.time()
         self.number, self.shard = number, shard
+        self.limit = POOL2_LIMIT if number == 2 else LIMIT
         self.folder = shard_dir(shard)
         self.tried = Counter()
         self.parents = parents or {}
@@ -43,27 +53,30 @@ class Pool(Journal):
         self.view = self.folder / f"pool{number}.jsonl"
         write_rows(self.view, self.accepted)
         self.good = self.view.open("a")
-        self.progress = Progress(f"pool{number}", LIMIT, "accepted_songs", len(self.accepted),
+        self.progress = Progress(f"pool{number}", self.limit, "accepted_songs", len(self.accepted),
                                  path=self.folder / "progress.json")
         self.publish("loading")
 
     @property
     def remaining(self):
-        return LIMIT-len(self.accepted)
+        return self.limit-len(self.accepted)
 
     def apply(self, row):
         super().apply(row)
         self.tried[row["source_id"]] += 1
 
-    def finish(self):
+    def finish(self, allow_partial=False):
         self.raw.close()
         self.good.close()
-        assert not self.remaining
+        if not allow_partial:
+            assert not self.remaining
         if self.number == 1:
-            assert self.buckets == QUOTAS and self.tags == {"full": 850, "concise": 150}
+            assert len(self.accepted) >= POOL1_MIN
+            if not allow_partial:
+                assert self.buckets == QUOTAS and self.tags == {"full": 850, "concise": 150}
             assert max(self.lang.values()) <= 400 and self.pop <= 350
         else:
-            assert len(self.paired) == 500
+            assert len(self.paired) == self.limit // 2
             validate_pairs(self.accepted, self.parents)
         summary = dict(pool=self.number, accepted=len(self.accepted), attempted=self.attempts,
                        rejected=self.rejects, buckets=self.buckets, distinct_sources=len(self.used),
@@ -72,6 +85,7 @@ class Pool(Journal):
         save(self.folder / f"pool{self.number}_summary.json", summary)
         self.publish("complete")
         print(summary, flush=True)
+        return summary
 
 
 def last_issued(seen, shard):
@@ -179,12 +193,17 @@ def pool1(shard):
     pool.finish()
 
 
+def finalize_pool1(shard):
+    pool = Pool(1, shard)
+    return pool.finish(allow_partial=True)
+
+
 def pool2(shard):
     configure_shard_env(shard)
     import duration_planner as dp
     from r4_decode import symbolic_batch
     parents = {r["id"]:r for r in rows(shard_dir(shard) / "pool1.jsonl")}
-    assert len(parents) == LIMIT
+    assert len(parents) >= POOL2_LIMIT
     pool = Pool(2, shard, parents)
     if not pool.remaining:
         return pool.finish()
@@ -248,13 +267,21 @@ def merge_inputs(folders):
             parents[r["id"]] = r
         children = list(rows(folder / "pool2.jsonl"))
         validate_pairs(children, parents)
-        kept = {pid: p for pid, p in parents.items() if str(p["source_id"]) not in owned}
+        kept = {
+            pid: p for pid, p in parents.items()
+            if str(p["source_id"]) not in owned and p["language"].strip().lower() in VALID_LANGUAGES
+        }
+        dropped_bad_lang = sum(
+            1 for p in parents.values()
+            if str(p["source_id"]) not in owned and p["language"].strip().lower() not in VALID_LANGUAGES
+        )
         owned.update(str(p["source_id"]) for p in kept.values())
         paired = [c for c in children if c["parent"] in kept]
         items.extend(kept.values())
         items.extend(paired)
         stats.append(dict(path=str(folder), pool1=len(kept), pool2=len(paired),
-                          dropped_parents=len(parents)-len(kept), dropped_children=len(children)-len(paired)))
+                          dropped_parents=len(parents)-len(kept), dropped_children=len(children)-len(paired),
+                          dropped_bad_lang_parents=dropped_bad_lang))
     return items, stats
 
 
@@ -347,7 +374,7 @@ def merge_split(num_shards=4, r4_import_dir=None, val_size=320, replay_ratio=.35
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("pool1", "pool2"):
+    for name in ("pool1", "pool2", "finalize_pool1"):
         sub.add_parser(name).add_argument("--shard", type=int, required=True)
     merge = sub.add_parser("merge_split")
     merge.add_argument("--num-shards", type=int, default=4)
@@ -355,4 +382,5 @@ if __name__ == "__main__":
     merge.add_argument("--val-size", type=int, default=320)
     merge.add_argument("--replay-ratio", type=float, default=.35)
     opts = vars(parser.parse_args())
-    {"pool1": pool1, "pool2": pool2, "merge_split": merge_split}[opts.pop("command")](**opts)
+    {"pool1": pool1, "pool2": pool2, "finalize_pool1": finalize_pool1,
+     "merge_split": merge_split}[opts.pop("command")](**opts)

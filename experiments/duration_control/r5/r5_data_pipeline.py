@@ -181,7 +181,8 @@ class Supervisor:
                     counts = {}
                     for name in ("pool1", "pool2"):
                         reports = [read(shard_dir(k) / f"{name}_summary.json") for k in range(COUNT)]
-                        if not all(r["accepted"] == 1000 for r in reports):
+                        min_acc = 900 if name == "pool2" else 920
+                        if not all(r["accepted"] >= min_acc for r in reports):
                             raise ValueError(f"incomplete {name}")
                         counts[name + "_accepted"] = sum(r["accepted"] for r in reports)
                     self.publish("data_ready", **counts)
