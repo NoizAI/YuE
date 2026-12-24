@@ -291,8 +291,8 @@ def pool2():
             raise RuntimeError("exhausted matched parents")
         # Batch similar target lengths on each side. Release only complete pairs.
         pairs = sorted(pairs[:pool.remaining//2], key=lambda pair: pair[0]["natural_s"])
-        for start in range(0, len(pairs), 16):
-            chunk = pairs[start:start+16]
+        for start in range(0, len(pairs), 20):
+            chunk = pairs[start:start+20]
             sides = []
             for side in zip(*chunk):
                 batch, generated = list(side), []

@@ -20,7 +20,7 @@ from types import MethodType
 import re
 from plan_model import TARGET, YuE2ForCausalLM, LoraConfig, TaskType, get_peft_model
 
-LR, BETA, PACK, CHUNK = 5e-5, .05, 8192, 256
+LR, BETA, PACK, CHUNK, CKPT_LAYERS = 5e-5, .05, 8192, 512, 0
 pm.PACK = PACK
 
 
@@ -102,16 +102,20 @@ class Weighted(Batch):
     denominator: float
     kl_mask: torch.Tensor
     counts: tuple
+    ref_h: torch.Tensor | None = None
 
     def cuda(self):
         b = super().cuda()
         return Weighted(**vars(b), weights=self.weights.cuda(non_blocking=True),
                         types=self.types.cuda(non_blocking=True), denominator=self.denominator,
-                        kl_mask=self.kl_mask.cuda(non_blocking=True), counts=self.counts)
+                        kl_mask=self.kl_mask.cuda(non_blocking=True), counts=self.counts,
+                        ref_h=self.ref_h.cuda(non_blocking=True) if self.ref_h is not None else None)
 
 
 def pack(songs):
-    ids, weights, types, kl = map(np.concatenate, zip(*songs))
+    ids, weights, types, kl = map(np.concatenate, zip(*(s[:4] for s in songs)))
+    ref_parts = [s[4] for s in songs]
+    ref_h = torch.cat(ref_parts, dim=0) if all(r is not None for r in ref_parts) else None
     lengths = [len(x[0]) for x in songs]
     cu = np.cumsum([0, *lengths], dtype=np.int32)
     positions = np.concatenate([np.arange(n) for n in lengths])
@@ -119,11 +123,13 @@ def pack(songs):
     idx = np.flatnonzero(labels[1:] != -100)
     active = weights[idx+1]
     assert np.all(labels[cu[:-1]] == -100) and len(ids) <= pm.PACK
+    if ref_h is not None:
+        assert ref_h.shape[0] == len(idx), (ref_h.shape, len(idx))
     return Weighted(torch.from_numpy(ids[None]), torch.from_numpy(positions[None]),
                     torch.from_numpy(cu), torch.from_numpy(idx), torch.from_numpy(labels[1:][idx]),
                     max(lengths), torch.from_numpy(active), torch.from_numpy(types[idx+1]),
                     float(active.sum()), torch.from_numpy(kl[idx+1]),
-                    tuple(np.bincount(types[idx+1], minlength=4).tolist()))
+                    tuple(np.bincount(types[idx+1], minlength=4).tolist()), ref_h)
 
 
 def batches(items, epoch):
@@ -161,8 +167,8 @@ def windows(packs):
     return [packs[a:b] for a, b in zip(boundaries, boundaries[1:])]
 
 
-def train_forward(model, compiled):
-    """Recompute the first 16 blocks only. Preserve dropout RNG on recomputation."""
+def train_forward(model, compiled, ckpt_layers=CKPT_LAYERS):
+    """Optionally recompute the first ``ckpt_layers`` blocks; preserve dropout RNG."""
     from torch.utils.checkpoint import checkpoint
     forward = compiled or pm.DecoderLayer.forward
 
@@ -170,8 +176,44 @@ def train_forward(model, compiled):
         return checkpoint(forward, layer, *args, use_reentrant=False, preserve_rng_state=True, **kwargs)
 
     pm.set_compiled(model, forward)
-    for layer in model.model.layers[:16]:
+    for layer in model.model.layers[:ckpt_layers]:
         layer.forward = MethodType(checkpointed, layer)
+
+
+def precompute_refs(net, model, songs, progress=None, label="precompute_refs"):
+    """Run frozen base model ONCE over packed batches and store active hidden states on CPU."""
+    pm.set_compiled(model, None)
+    was_training = model.training
+    model.eval()
+    # Pack indices in length-descending bins so varlen_attn runs near peak saturation
+    indexed = sorted(enumerate(songs), key=lambda x: -len(x[1][0]))
+    bins, free = [], []
+    for pos, song in indexed:
+        n = len(song[0])
+        k = next((i for i, size in enumerate(free) if n <= size), len(bins))
+        if k == len(bins):
+            bins.append([])
+            free.append(PACK)
+        bins[k].append((pos, song))
+        free[k] -= n
+    refs = [None] * len(songs)
+    done = 0
+    with net.disable_adapter(), torch.no_grad():
+        for group in bins:
+            b = pack([s for _, s in group]).cuda()
+            states = pm.hidden(model, b)[0, :-1].index_select(0, b.idx).cpu()
+            offset = 0
+            for pos, song in group:
+                n_act = int(np.count_nonzero(song[1][1:] > 0))
+                refs[pos] = states[offset:offset+n_act].contiguous()
+                offset += n_act
+            assert offset == states.shape[0]
+            done += len(group)
+            if progress is not None:
+                progress.update(operation=label, precomputed=done, precompute_total=len(songs))
+    if was_training:
+        model.train()
+    return [(*song[:4], ref) for song, ref in zip(songs, refs, strict=True)]
 
 
 def reference(net, model, batch, compiled=None):
@@ -187,31 +229,42 @@ def reference(net, model, batch, compiled=None):
 
 
 def objective(model, states, ref_states, batch, window_weight=None):
-    assert not ref_states.requires_grad and not model.lm_head.weight.requires_grad
+    assert not model.lm_head.weight.requires_grad
     active = states[0, :-1].index_select(0, batch.idx)
-    ref = ref_states[0, :-1].index_select(0, batch.idx)
+    if ref_states.ndim == 3:
+        assert not ref_states.requires_grad
+        ref = ref_states[0, :-1].index_select(0, batch.idx)
+    else:
+        assert not ref_states.requires_grad and ref_states.shape == active.shape
+        ref = ref_states
     stats = active.new_zeros(6, dtype=torch.float32)
     grads = []
     inputs = (active, ref, batch.y, batch.weights, batch.types, batch.kl_mask)
     for x, rx, y, w, kind, mask in zip(*(v.split(CHUNK) for v in inputs), strict=True):
         if window_weight is not None:
             x = x.detach().requires_grad_()
-        with torch.no_grad():
-            log_ref = F.log_softmax(model.lm_head(rx).float(), -1)
         logits = model.lm_head(x).float()
-        ce = F.cross_entropy(logits, y, reduction="none")
         log_p = F.log_softmax(logits, -1)
-        kl = (log_ref.exp() * (log_ref - log_p)).sum(-1)
-        loss = (ce*w + BETA*kl*mask).sum()
+        ce = -log_p.gather(-1, y.unsqueeze(-1)).squeeze(-1)
+        idx_kl = mask.nonzero(as_tuple=True)[0]
+        if idx_kl.numel() > 0:
+            with torch.no_grad():
+                log_ref = F.log_softmax(model.lm_head(rx.index_select(0, idx_kl)).float(), -1)
+            kl_vals = (log_ref.exp() * (log_ref - log_p.index_select(0, idx_kl))).sum(-1)
+            kl_sum = kl_vals.sum()
+            del log_ref, kl_vals
+        else:
+            kl_sum = log_p.new_zeros(())
+        loss = (ce * w).sum() + BETA * kl_sum
         stats[0] += loss.detach()
-        stats[1] += (ce.detach()*w).sum()
-        stats[5] += (kl.detach()*mask).sum()
+        stats[1] += (ce.detach() * w).sum()
+        stats[5] += kl_sum.detach()
         if window_weight is not None:
-            grads.append(torch.autograd.grad(loss/window_weight, x)[0])
+            grads.append(torch.autograd.grad(loss / window_weight, x)[0])
         else:
             for i in (1, 2, 3):
-                stats[1+i] += (ce*(kind == i)).sum()
-        del log_p, logits, log_ref, loss, kl, ce
+                stats[1+i] += (ce * (kind == i)).sum()
+        del log_p, logits, loss, ce
     if window_weight is not None:
         active.backward(torch.cat(grads))
     return stats
@@ -259,12 +312,14 @@ def parity():
     pair = [x for _, x in samples]
     net, model, params, audit = init()
     model.eval()
-    b = pack(pair).cuda()
+    pair_ref = precompute_refs(net, model, pair)
+    b = pack(pair_ref).cuda()
     with torch.no_grad():
         states = pm.hidden(model, b)
         ref_states = reference(net, model, b)
         init_diff = (states-ref_states).abs().max().item()
-        stats = objective(model, states, ref_states, b)
+        pre_ref_diff = (b.ref_h - ref_states[0, :-1].index_select(0, b.idx)).abs().max().item()
+        stats = objective(model, states, b.ref_h, b)
         packed = stats[0].item()/b.denominator
         kl = stats[5].item()/b.counts[0]
         ref = 0.
@@ -290,20 +345,20 @@ def parity():
             b.ids[:, src] = 17
             diffs.append((states[:, dst] - pm.hidden(model, b)[:, dst]).abs().max().item())
         b.ids = original
-        assert max(diffs) == 0 and init_diff < 1e-3 and abs(kl) < 1e-6 and abs(ref-packed) < 1e-3, (
-            diffs, init_diff, kl, ref, packed)
+        assert max(diffs) == 0 and init_diff < 1e-3 and pre_ref_diff == 0.0 and abs(kl) < 1e-6 and abs(ref-packed) < 1e-3, (
+            diffs, init_diff, pre_ref_diff, kl, ref, packed)
     full = b
     assert full.n == PACK
     model.train()
     opt = torch.optim.AdamW(params, lr=LR, weight_decay=.01, fused=True)
     compiled = torch.compile(pm.DecoderLayer.forward, dynamic=True, fullgraph=True)
+
     def step(forward):
+        train_forward(model, forward, CKPT_LAYERS)
         torch.cuda.synchronize()
         start = time.perf_counter()
         opt.zero_grad(set_to_none=True)
-        frozen = reference(net, model, full, forward)
-        assert not frozen.requires_grad
-        loss = objective(model, pm.hidden(model, full), frozen, full, full.denominator)
+        loss = objective(model, pm.hidden(model, full), full.ref_h, full, full.denominator)
         torch.nn.utils.clip_grad_norm_(params, 1., foreach=True, error_if_nonfinite=True)
         opt.step()
         torch.cuda.synchronize()
@@ -313,24 +368,24 @@ def parity():
     torch.cuda.reset_peak_memory_stats()
     step(None)
     eager = step(None)
-    print("8192 eager", eager, "peak GiB", torch.cuda.max_memory_allocated()/2**30, flush=True)
+    print("8192 eager (precomputed ref)", eager, "peak GiB", torch.cuda.max_memory_allocated()/2**30, flush=True)
     warmup = step(compiled)
     graphs = counters["stats"]["unique_graphs"]
     latency = step(compiled)
     delta = counters["stats"]["unique_graphs"] - graphs
     peak = torch.cuda.max_memory_allocated()/2**30
-    # Nonzero adapters now make this an independent reference isolation check.
     pm.set_compiled(model, None)
     model.eval()
     drift = (reference(net, model, b)-ref_states).abs().max().item()
     result = dict(blas="cublaslt", packed=packed, unpacked=ref, loss_diff=abs(ref-packed), kl_at_init=kl,
                   ids=[sid for sid, _ in samples], ref_max_abs_diff=max(init_diff, drift),
+                  precomputed_ref_max_diff=pre_ref_diff,
                   cross_song_isolation=max(diffs), bidirectional=diffs, n_tokens=full.n,
                   type_counts=full.counts, weight_sum=full.denominator, chunk=CHUNK,
-                  peak_vram_gib=peak, checkpointed_layers=16, eager_step_s=eager, compiled_step_s=latency,
-                  compile_warmup_s=warmup, extra_graphs=delta, reference="uncompiled disable_adapter",
+                  peak_vram_gib=peak, checkpointed_layers=CKPT_LAYERS, eager_step_s=eager, compiled_step_s=latency,
+                  compile_warmup_s=warmup, extra_graphs=delta, reference="precomputed disable_adapter",
                   lora=audit, target_steps=TARGET_STEPS, utc=utc())
-    assert peak < 26 and delta == 0 and graphs > 0 and drift < 1e-3, result
+    assert peak < 28.0 and delta == 0 and graphs > 0 and drift < 1e-3, result
     return result
 
 
@@ -344,7 +399,7 @@ def validate(net, model, held, progress):
         total = torch.zeros(6, device="cuda")
         for batch in packs:
             b = batch.cuda()
-            ref = reference(net, model, b)
+            ref = b.ref_h if b.ref_h is not None else reference(net, model, b)
             total += objective(model, pm.hidden(model, b), ref, b)
         loss, ce, mid, close, end, kl = total.tolist()
         metrics["val_loss_"+kind] = ce / sum(x.denominator for x in packs)
@@ -383,17 +438,24 @@ def train():
     held = {name: [encode(r, vanilla) for r in val]
             for name, vanilla in [("duration_weighted", False), ("vanilla", True)]}
     assert max(len(x[0]) for seq in [songs, *held.values()] for x in seq) <= PACK
-    held = {k: batches(v, 0) for k, v in held.items()}
+    net, model, params, audit = init()
+    assert audit == evidence["lora"]
+    t_ref0 = time.perf_counter()
+    progress.update(operation="precompute_refs_train")
+    songs = precompute_refs(net, model, songs, progress, "precompute_refs_train")
+    held = {k: batches(precompute_refs(net, model, v, progress, "precompute_refs_" + k), 0)
+            for k, v in held.items()}
+    ref_precompute_s = time.perf_counter() - t_ref0
+    print(f"Precomputed frozen base refs in {ref_precompute_s:.1f}s", flush=True)
     groups = [windows(batches(songs, epoch)) for epoch in range(1, EPOCHS+1)]
     progress.total = steps = sum(map(len, groups))
     assert steps == TARGET_STEPS
     warmup = max(1, round(.05*steps))
-    net, model, params, audit = init()
-    assert audit == evidence["lora"]
     optimizer = torch.optim.AdamW(params, lr=LR, weight_decay=.01, fused=True)
     summary = dict(started=utc(), audit=audit, validation=[], epochs=EPOCHS, steps=steps,
                    warmup=warmup, learning_rate=LR, weight_decay=.01, max_grad_norm=1.,
                    steps_per_epoch=STEPS_PER_EPOCH, pack=pm.PACK, precision="bf16", ce="fp32", beta=BETA, chunk=CHUNK,
+                   ckpt_layers=CKPT_LAYERS, ref_precompute_s=ref_precompute_s,
                    total_vram_gib=torch.cuda.get_device_properties(0).total_memory / 2**30)
     step = 0
     with SummaryWriter(str(OUT / "tensorboard" / "r4_native_r16")) as writer, \
@@ -411,6 +473,7 @@ def train():
         compiled = torch.compile(pm.DecoderLayer.forward, dynamic=True, fullgraph=True)
         for epoch, epoch_groups in enumerate(groups, 1):
             model.train()
+            train_forward(model, compiled, CKPT_LAYERS)
             progress.update(operation="compile" if epoch == 1 else "train", epoch=epoch)
             for group in epoch_groups:
                 started = time.perf_counter()
@@ -424,8 +487,7 @@ def train():
                 tokens = sum(b.n for b in group)
                 for cpu in group:
                     b = cpu.cuda()
-                    ref = reference(net, model, b, compiled)
-                    loss += objective(model, pm.hidden(model, b), ref, b, denominator)[0]
+                    loss += objective(model, pm.hidden(model, b), b.ref_h, b, denominator)[0]
                 norm = torch.nn.utils.clip_grad_norm_(params, 1., foreach=True, error_if_nonfinite=True)
                 ce, norm = torch.stack([loss/denominator, norm.float()]).tolist()
                 if not math.isfinite(ce):

@@ -1,7 +1,8 @@
-"""YuE2 native sampling, batched graph decoding and incremental clock prefill."""
+"""YuE2 native sampling, batched graph decoding and lossless fast ABC sampling."""
 import math
 import re
 import time
+from collections import Counter
 from dataclasses import replace
 
 import r4_common
@@ -24,13 +25,53 @@ def polish(row, target_s):
     return bpm != original
 
 
-def symbolic_batch(model, prompts, mode, progress, use_section_guard=True):
+def make_abc_allowed_mask(vocab_size, device):
+    import torch
+    mask = torch.full((1, vocab_size), float("-inf"), dtype=torch.float32, device=device)
+    mask[0, :dp.EOD] = 0.0
+    mask[0, dp.ABC_END] = 0.0
+    return mask
+
+
+def fast_sample_abc(scores, sampling, history, step, generator, allowed_mask):
+    """Exact lossless ABC sampling: sparse penalty + top-k-then-top-p (no 184k sort).
+
+    Leaves ``scores`` unmodified when called on a shared CUDA Graph output view.
+    Returns a scalar CUDA tensor token ID so the caller performs 1 sync per batch step.
+    """
+    import torch
+    work = scores.float() + allowed_mask
+    if step < sampling.min_tokens:
+        work[0, dp.ABC_END] = -float("inf")
+    if sampling.repetition_penalty != 1.0 and history:
+        recent = history[-sampling.penalty_window:]
+        counts = Counter(recent)
+        ids = torch.tensor(list(counts.keys()), dtype=torch.long, device=work.device)
+        freqs = torch.tensor(list(counts.values()), dtype=torch.float32, device=work.device)
+        alpha = sampling.repetition_penalty ** freqs
+        vals = work[0, ids]
+        work[0, ids] = torch.where(vals < 0, vals * alpha, vals / alpha)
+    if sampling.temperature == 0:
+        return work.argmax(-1).reshape(())
+    if sampling.temperature != 1:
+        work = work / sampling.temperature
+    k = min(sampling.top_k, work.shape[-1])
+    top_vals, top_idx = work.topk(k, dim=-1)
+    if sampling.top_p < 1:
+        probs = top_vals.softmax(-1)
+        removed = probs.cumsum(-1) - probs > sampling.top_p
+        removed[..., :1] = False
+        top_vals = top_vals.masked_fill(removed, -float("inf"))
+    probs = top_vals.softmax(-1)
+    draw = torch.multinomial(probs, 1, generator=generator)
+    return top_idx.gather(-1, draw).reshape(())
+
+
+def symbolic_batch(model, prompts, mode, progress, use_section_guard=True, fuse_projections=True):
     import torch
     from yue2.batching import BatchGraphAR
     from yue2.cuda_graph import GraphAR
-    from yue2.sampling import distribution
 
-    patch_norm(model)
     start = time.monotonic()
     tok = tokenizer()
     prefixes = [prompt_ids(p, tok, mode != "base_guard_v3") for p in prompts]
@@ -48,8 +89,10 @@ def symbolic_batch(model, prompts, mode, progress, use_section_guard=True):
     stops = [None]*n
     pieces = {}
     suffixes = {}
+    allowed_mask = make_abc_allowed_mask(model.config.vocab_size, model.model.embed_tokens.weight.device)
     with torch.inference_mode():
-        graph = (BatchGraphAR if n > 1 else GraphAR)(model, prefixes, capacity)
+        graph_cls = BatchGraphAR if n > 1 else GraphAR
+        graph = graph_cls(model, prefixes, capacity, fuse_projections=fuse_projections)
         try:
             logits = graph.prefill()
             for step in range(limit):
@@ -67,10 +110,8 @@ def symbolic_batch(model, prompts, mode, progress, use_section_guard=True):
                         continue
                     if g.guarded:
                         g.mask(scores, step, limit)
-                    filtered = distribution(scores, sampling, sequences[i], step, "abc")
+                    draws.append(fast_sample_abc(scores, sampling, sequences[i], step, random[i], allowed_mask))
                     active.append(i)
-                    draws.append(torch.multinomial(filtered.softmax(-1), 1,
-                                                   generator=random[i]).reshape(()))
                 if not active:
                     break
                 sampled = torch.stack(draws).tolist()
@@ -119,24 +160,3 @@ def symbolic_batch(model, prompts, mode, progress, use_section_guard=True):
         row["intervention"] = polished or g.outro_source == "injected" or stop == "aligned_abc_end"
         result.append(row)
     return result
-
-
-def rms_forward(self, x):
-    from torch.nn import functional as F
-    import torch
-    # torch's fused kernel rounds after x * inv. YuE2 rounds inv before the
-    # product. Repair disagreements on device before applying the learned gain.
-    fused = F.rms_norm(x, (x.shape[-1],), None, self.eps)
-    inv = torch.rsqrt(x.float().square().mean(-1, keepdim=True) + self.eps)
-    rounded = x * inv.to(x.dtype)
-    return torch.where(fused == rounded, fused, rounded) * self.weight
-
-
-def patch_norm(model):
-    from types import MethodType
-    from yue2.modeling_yue2 import RMSNorm
-    if not getattr(model, "_r4_norm", False):
-        for m in model.modules():
-            if isinstance(m, RMSNorm):
-                m.forward = MethodType(rms_forward, m)
-        model._r4_norm = True
