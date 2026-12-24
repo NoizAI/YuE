@@ -20,7 +20,7 @@ from types import MethodType
 import re
 from plan_model import TARGET, YuE2ForCausalLM, LoraConfig, TaskType, get_peft_model
 
-LR, BETA, PACK, CHUNK = 5e-5, .05, 8192, 512
+LR, BETA, PACK, CHUNK = 5e-5, .05, 8192, 256
 pm.PACK = PACK
 
 
@@ -161,16 +161,29 @@ def windows(packs):
     return [packs[a:b] for a, b in zip(boundaries, boundaries[1:])]
 
 
+def train_forward(model, compiled):
+    """Recompute the first 16 blocks only. Preserve dropout RNG on recomputation."""
+    from torch.utils.checkpoint import checkpoint
+    forward = compiled or pm.DecoderLayer.forward
+
+    def checkpointed(layer, *args, **kwargs):
+        return checkpoint(forward, layer, *args, use_reentrant=False, preserve_rng_state=True, **kwargs)
+
+    pm.set_compiled(model, forward)
+    for layer in model.model.layers[:16]:
+        layer.forward = MethodType(checkpointed, layer)
+
+
 def reference(net, model, batch, compiled=None):
     # Keep disable_adapter and its submodules out of Dynamo's training graph.
-    if compiled is not None:
+    if model.training:
         pm.set_compiled(model, None)
     try:
         with net.disable_adapter(), torch.no_grad():
             return pm.hidden(model, batch)
     finally:
-        if compiled is not None:
-            pm.set_compiled(model, compiled)
+        if model.training:
+            train_forward(model, compiled)
 
 
 def objective(model, states, ref_states, batch, window_weight=None):
@@ -285,7 +298,6 @@ def parity():
     opt = torch.optim.AdamW(params, lr=LR, weight_decay=.01, fused=True)
     compiled = torch.compile(pm.DecoderLayer.forward, dynamic=True, fullgraph=True)
     def step(forward):
-        pm.set_compiled(model, forward)
         torch.cuda.synchronize()
         start = time.perf_counter()
         opt.zero_grad(set_to_none=True)
@@ -315,7 +327,7 @@ def parity():
                   ids=[sid for sid, _ in samples], ref_max_abs_diff=max(init_diff, drift),
                   cross_song_isolation=max(diffs), bidirectional=diffs, n_tokens=full.n,
                   type_counts=full.counts, weight_sum=full.denominator, chunk=CHUNK,
-                  peak_vram_gib=peak, eager_step_s=eager, compiled_step_s=latency,
+                  peak_vram_gib=peak, checkpointed_layers=16, eager_step_s=eager, compiled_step_s=latency,
                   compile_warmup_s=warmup, extra_graphs=delta, reference="uncompiled disable_adapter",
                   lora=audit, target_steps=TARGET_STEPS, utc=utc())
     assert peak < 26 and delta == 0 and graphs > 0 and drift < 1e-3, result
@@ -399,7 +411,6 @@ def train():
         compiled = torch.compile(pm.DecoderLayer.forward, dynamic=True, fullgraph=True)
         for epoch, epoch_groups in enumerate(groups, 1):
             model.train()
-            pm.set_compiled(model, compiled)
             progress.update(operation="compile" if epoch == 1 else "train", epoch=epoch)
             for group in epoch_groups:
                 started = time.perf_counter()

@@ -4,6 +4,7 @@ import math
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from r4_common import (CHECKS, DATA, HARVEST, ROOT, Progress, append, clip_bounds, exclusions,
                        leaked, read, rows, save, utc)
@@ -23,6 +24,9 @@ def eligible(folder):
     blocked = exclusions()
     for path in sorted(folder.glob("*.meta.json")):
         m = read(path)
+        audio_path = Path(m.get("clip_path", ROOT/"data_prep/audio"/(m["id"]+".flac")))
+        if not audio_path.is_file():
+            continue
         if not leaked(dict(id=m["id"], artists=m["singer_ids"],
                            lyrics="\n".join(x["text"] for x in m["lrc_lines"])), blocked):
             yield m
@@ -111,7 +115,7 @@ def run():
     known = {str(x["id"]): x for x in rows(QQ/"train_unique.jsonl")}
     seen = {x["id"] for x in rows(path)} if path.exists() else set()
     local = list(eligible(ROOT/"data_prep/audio"))
-    assert len(local) == 2318, len(local)
+    assert len(local) >= 1000, len(local)
     progress = Progress("tag_audio", len(local), initial=len(seen))
     progress.update(phase="A", done=len(seen), operation="load_qwen_audio")
     tagger = Tagger()

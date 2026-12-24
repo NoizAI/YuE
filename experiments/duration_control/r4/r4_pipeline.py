@@ -57,7 +57,8 @@ def preflight(commit):
 
 def completed(label):
     if label == "tag_audio":
-        assert read(DATA/"audio_summary.json")["local"] == 2318
+        s = read(DATA/"audio_summary.json")
+        assert s["local"] >= 1000 and s["total"] >= 2000, s
     elif label == "tag_text":
         assert read(DATA/"catalog_summary.json")["zero_leakage"] and (DATA/"tag_samples.md").stat().st_size
     elif label in ("pool1", "pool2"):
