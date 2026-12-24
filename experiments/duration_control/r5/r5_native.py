@@ -13,7 +13,7 @@ def configure_shard_env(shard):
     visible = os.environ.setdefault("CUDA_VISIBLE_DEVICES", str(shard))
     if visible != str(shard) and not (visible.startswith("GPU-") and "," not in visible):
         raise ValueError(f"expected one GPU for shard {shard}, got {visible!r}")
-    base = Path(f"/dev/shm/r5_gpu{shard}")
+    base = Path(os.environ.get("R5_CACHE_ROOT", "/workspace/yue2-exp/r5/cache")) / f"gpu{shard}"
     for env, name in (("VLLM_CACHE_ROOT", "vllm"), ("TORCHINDUCTOR_CACHE_DIR", "inductor"),
                       ("TRITON_CACHE_DIR", "triton"), ("XDG_CACHE_HOME", "cache")):
         path = base / name
