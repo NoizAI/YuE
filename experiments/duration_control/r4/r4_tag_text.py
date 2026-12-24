@@ -140,8 +140,8 @@ def run():
                   gpu_memory_utilization=.84, seed=SEED)
         token = llm.get_tokenizer()
         grammar = (r'\{"language":"[A-Za-z -]{2,32}","sections":\[\[1,"('+"|".join(NAMES)+
-                   r')"\](,\[[1-9][0-9]{0,3},"('+"|".join(NAMES)+r')"\])*\]\}')
-        params = SamplingParams(temperature=0, max_tokens=2048,
+                   r')"\](,\[[1-9][0-9]{0,3},"('+"|".join(NAMES)+r')"\]){0,24}\]\}')
+        params = SamplingParams(temperature=0, max_tokens=512,
                                 structured_outputs=StructuredOutputsParams(regex=grammar))
         try:
             with path.open("a") as log:
@@ -151,7 +151,10 @@ def run():
                                                          tokenize=False, add_generation_prompt=True)
                                for m, lines in chunk]
                     for (m, _), reply in zip(chunk, llm.generate(prompts, params, use_tqdm=False), strict=True):
-                        obj = json.loads(reply.outputs[0].text)
+                        try:
+                            obj = json.loads(reply.outputs[0].text)
+                        except json.JSONDecodeError:
+                            obj = {"language": "", "sections": [], "error": "truncated_json"}
                         append(log, dict(id=m["id"], result=obj))
                         results[m["id"]] = obj
                     progress.update(len(results), operation="sectioning")

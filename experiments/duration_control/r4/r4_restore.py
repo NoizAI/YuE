@@ -26,7 +26,7 @@ def restore(part, files):
     if (path/"delivered.json").exists():
         return len(files)
     wanted = {name: x for name, x in files.items() if not (path/(x["id"]+".flac")).is_file()}
-    raw = path/"current.raw"
+    raw = path/"current.flac"
     if wanted:
         with subprocess.Popen(["zstdcat", str(SOURCE/next(iter(files.values()))["archive"])],
                               stdout=-1, bufsize=2**20) as proc:
