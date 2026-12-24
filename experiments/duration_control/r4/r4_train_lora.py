@@ -114,7 +114,7 @@ class Weighted(Batch):
 
 def pack(songs):
     ids, weights, types, kl = map(np.concatenate, zip(*(s[:4] for s in songs)))
-    ref_parts = [s[4] for s in songs]
+    ref_parts = [s[4] if len(s) > 4 else None for s in songs]
     ref_h = torch.cat(ref_parts, dim=0) if all(r is not None for r in ref_parts) else None
     lengths = [len(x[0]) for x in songs]
     cu = np.cumsum([0, *lengths], dtype=np.int32)

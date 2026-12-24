@@ -56,15 +56,18 @@ def fast_sample_abc(scores, sampling, history, step, generator, allowed_mask):
     if sampling.temperature != 1:
         work = work / sampling.temperature
     k = min(sampling.top_k, work.shape[-1])
-    top_vals, top_idx = work.topk(k, dim=-1)
+    thr = work.topk(k, dim=-1).values[0, -1]
+    cand_idx = torch.nonzero(work[0] >= thr, as_tuple=True)[0]
+    top_vals, order = work[0, cand_idx].sort(descending=True)
+    top_idx = cand_idx.index_select(0, order)
     if sampling.top_p < 1:
         probs = top_vals.softmax(-1)
         removed = probs.cumsum(-1) - probs > sampling.top_p
-        removed[..., :1] = False
+        removed[:1] = False
         top_vals = top_vals.masked_fill(removed, -float("inf"))
     probs = top_vals.softmax(-1)
     draw = torch.multinomial(probs, 1, generator=generator)
-    return top_idx.gather(-1, draw).reshape(())
+    return top_idx.index_select(0, draw).reshape(())
 
 
 def symbolic_batch(model, prompts, mode, progress, use_section_guard=True, fuse_projections=True):
