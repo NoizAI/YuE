@@ -24,17 +24,21 @@ VOCAL = "% verse\nV: Vocal\n"
 class GuardTests(unittest.TestCase):
     def setUp(self):
         meter = ["M", " M", "M:", "M:4/4", "\t M:3/4", "More"]
+        intro = ["intro", "Intro", " intro", " Intro", "INTRO", " INTRO"]
         valid = list("ABCDEFGabcdefgmzZ|") + ['"Cm"', ' "C/G"z16', " z", " a", ":","\nM"]
-        pieces = meter + valid
+        pieces = meter + intro + valid
         tok = SimpleNamespace(_enc=SimpleNamespace(n_vocab=len(pieces)),
-                              decode=lambda ids: pieces[ids[0]])
+                              decode=lambda ids: pieces[ids[0]],
+                              encode=lambda s: [pieces.index(s)])
         self.meter = tuple(range(len(meter)))
+        self.intro = tuple(range(len(meter), len(meter) + len(intro)))
         guard.r5_vocab.cache_clear()
         self.addCleanup(guard.r5_vocab.cache_clear)
         with patch.object(guard, "tokenizer", return_value=tok), \
                 patch.object(guard, "r4_vocab", return_value={"meter": (2,), "outro": (88,)}):
             vocab = guard.r5_vocab()
-        self.assertEqual(vocab, dict(meter=self.meter, outro=(88,)))
+        self.assertEqual(vocab["meter"], self.meter)
+        self.assertEqual(vocab["intro"], self.intro)
 
     def test_mask_and_real_parse_error(self):
         import numpy as np
@@ -73,11 +77,11 @@ class GuardTests(unittest.TestCase):
                                make_abc_allowed_mask=lambda *a: None, fast_sample_abc=lambda *a: decode.dp.ABC_END,
                                describe=lambda *a, **kw: dict(kw, abc_valid=False)), \
                 patch.object(decode.dp, "admit", return_value=(1, {})) as admit:
-            for mode in ("clock_only", "r5_guard_v1", "base_guard_v2", "base_guard_v4"):
+            for mode in ("clock_only", "r5_guard_v1", "r5_guard_v2", "base_guard_v2", "base_guard_v4", "base_guard_v5"):
                 result = decode.symbolic_batch(model, [prompt], mode, None, use_section_guard=False)
-                clocked = mode in ("clock_only", "r5_guard_v1")
+                clocked = mode in ("clock_only", "r5_guard_v1", "r5_guard_v2")
                 self.assertEqual(result[0]["mode"], mode)
-                admit.assert_called_with(model, [[clocked]], decode.dp.ABC.max_tokens + (6144 if clocked else 16))
+                admit.assert_called_with(model, [[clocked]], decode.dp.ABC.max_tokens + (6144 if clocked else 256))
 
     def test_tail_and_sections(self):
         g = guard.R5ClockGuard(75, "r5_guard_v1", "[Verse]")
@@ -104,6 +108,50 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(g.mask_end(4, 4096))
         self.assertFalse(g.guarded)
         self.assertTrue(g.clocked)
+
+    def test_guard_v2_intro_cap_and_interlude_redirect(self):
+        # 1. target_s=45 bans intro when lyrics have no [Intro]
+        g45 = guard.R5ClockGuard(45, "r5_guard_v2", "[Chorus]\nHello")
+        g45.feed(HEADER)
+        g45.feed("%")
+        with patch.object(guard, "section_bans", return_value=(77,)):
+            bans = g45.bans()
+        self.assertIn(77, bans)
+        for i in self.intro:
+            self.assertIn(i, bans)
+
+        # 2. target_s=75 redirects intro after 4 bars to first sung section
+        for mode, expect_prefix in (("r5_guard_v2", "% [left="), ("base_guard_v5", "% chorus\n")):
+            g75 = guard.R5ClockGuard(75, mode, "[Chorus]\nHello")
+            g75.feed(HEADER)
+            g75.feed("% intro\n")
+            out = g75.feed('V: Vocal\n"C"z16|"C"z16|"C"z16|"C"z16|\nV: Ins\nZ4|\n')
+            self.assertTrue(out.startswith(expect_prefix), (mode, out))
+            self.assertIn("chorus", out)
+            self.assertEqual(g75.intro_redirects, 1)
+            self.assertEqual(g75.current_section, "chorus")
+
+        # 3. 3+ consecutive sung rest bars redirect to % interlude, then 8-bar interlude exits to chorus
+        g150 = guard.R5ClockGuard(150, "r5_guard_v2", "[Verse]\nA\n\n[Chorus]\nB")
+        g150.feed(HEADER)  # 150s @ 120 BPM = 300q
+        g150.feed("% verse\n")
+        self.assertEqual(g150.feed('V: Vocal\n"C"c4d4e4f4|"C"z16|"C"z16|"C"z16|\nV: Ins\nZ4|\n'),
+                         "% [left=284q] interlude\n")
+        self.assertEqual(g150.interlude_redirects, 1)
+        out_exit = g150.feed('V: Vocal\nZ4|\nV: Ins\nZ4|\nV: Vocal\nZ4|\nV: Ins\nZ4|\n')
+        self.assertEqual(out_exit, "% [left=252q] chorus\n")
+        self.assertEqual(g150.interlude_exits, 1)
+
+        # 4. Near budget end (0 < R <= W_close), sung rest redirects to % outro
+        g_end = guard.R5ClockGuard(60, "base_guard_v5", "[Chorus]\nHi")
+        g_end.feed(HEADER)  # Q_total=120, W_close=30
+        g_end.feed("% chorus\n")
+        g_end.feed('V: Vocal\nZ4|\nV: Ins\nZ4|\n')  # R=104
+        g_end.elapsed_q = 96
+        g_end.vocal = g_end.ins = 24
+        out_o = g_end.feed('V: Vocal\nZ4|\nV: Ins\nZ4|\n')  # R=8 <= W_close
+        self.assertEqual(out_o, "% outro\n")
+        self.assertEqual(g_end.outro_source, "injected")
 
 
 class DataTests(unittest.TestCase):

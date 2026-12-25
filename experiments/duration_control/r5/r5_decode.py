@@ -17,16 +17,16 @@ def symbolic_batch(model, prompts, mode, progress, use_section_guard=True, fuse_
 
     start = time.monotonic()
     tok = tokenizer()
-    if mode not in ("clock_only", "r5_guard_v1", "base_guard_v4", "base_guard_v2"):
+    if mode not in ("clock_only", "r5_guard_v1", "r5_guard_v2", "base_guard_v4", "base_guard_v5", "base_guard_v2"):
         raise ValueError(mode)
-    clocked = mode in ("clock_only", "r5_guard_v1")
+    clocked = mode in ("clock_only", "r5_guard_v1", "r5_guard_v2")
     prefixes = [prompt_ids(p, tok, clocked) for p in prompts]
     # Keep the native 4096 draws separate from deterministic prefill. Allow
     # ABC_END at the first draw in T1, without the native minimum-length ban.
     unmasked = replace(dp.ABC, min_tokens=0)
     sampling = unmasked if mode == "clock_only" else dp.ABC
     limit = sampling.max_tokens
-    capacity = limit + (6144 if clocked else 16)
+    capacity = limit + (6144 if clocked else 256)
     n, _ = dp.admit(model, prefixes, capacity)
     prompts, prefixes = prompts[:n], prefixes[:n]
     guards = [BaseBarGuardV2(p["target_s"]) if mode == "base_guard_v2" else

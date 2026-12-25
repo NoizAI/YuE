@@ -1,10 +1,17 @@
-"""R4 quarter-note clock with recoverable R5 guard masks."""
+"""R4 quarter-note clock with recoverable R5 guard masks and optional anti-padding rules."""
+import re
 from functools import lru_cache
+from fractions import Fraction
 
 import r5_common  # Register the shared duration-control imports.
+import duration_planner as dp
 from r4_guard import (R4ClockGuard, SUNG, section_names, section_bans, vocab as r4_vocab,
                       closing, budget, inline, outro)
 from r4_protocol import tokenizer
+
+SECTION_LINE = re.compile(r"^%(?:\s+\[left=\d+q\])?\s+([A-Za-z-]+)\b")
+CHORD_QUOTES = re.compile(r'"[^"]*"')
+PITCH = re.compile(r"[A-Ga-g]")
 
 
 @lru_cache(None)
@@ -12,18 +19,122 @@ def r5_vocab():
     tok = tokenizer()
     meter = tuple(i for i in range(tok._enc.n_vocab)
                   if tok.decode([i]).lstrip(" \t").startswith("M"))
-    return {**r4_vocab(), "meter": meter}
+    intro_ids = {i for i in range(tok._enc.n_vocab)
+                 if tok.decode([i]).lstrip(" ").casefold().startswith("intro")}
+    for word in ("intro", "Intro", "INTRO"):
+        for space in ("", " "):
+            token = tok.encode(space + word)[0]
+            if tok.decode([token]).strip():
+                intro_ids.add(token)
+    return {**r4_vocab(), "meter": meter, "intro": tuple(sorted(intro_ids))}
+
+
+def _count_bar_rests(line, consec):
+    for raw in line.rstrip("|").split("|"):
+        bar = raw.strip()
+        if not bar:
+            continue
+        m = re.fullmatch(r"Z([2-9]\d*)", bar)
+        if m:
+            consec += int(m.group(1))
+        elif PITCH.search(CHORD_QUOTES.sub("", bar)):
+            consec = 0
+        else:
+            consec += 1
+    return consec
 
 
 class R5ClockGuard(R4ClockGuard):
     def __init__(self, target_s, mode="clock_only", lyrics=None, use_section_guard=True):
-        if mode not in ("clock_only", "r5_guard_v1", "base_guard_v4"):
+        if mode not in ("clock_only", "r5_guard_v1", "r5_guard_v2", "base_guard_v4", "base_guard_v5"):
             raise ValueError(mode)
         super().__init__(target_s, "clock_only", lyrics, use_section_guard)
         self.mode = mode
         self.guarded = mode != "clock_only"
-        self.clocked = mode != "base_guard_v4"
+        self.clocked = mode in ("clock_only", "r5_guard_v1", "r5_guard_v2")
+        self.anti_pad = mode in ("r5_guard_v2", "base_guard_v5")
+        ordered = [s.lower().replace("prechorus", "pre-chorus")
+                   for s in re.findall(r"\[\s*([a-zA-Z-]+)\s*\]", lyrics or "")]
+        self.lyric_headers = set(ordered)
+        self.first_sung = next((s for s in ordered if s in SUNG), "verse")
+        self.resume_sung = next((s for s in ordered if s == "chorus"), self.first_sung)
+        self.current_section = None
+        self.section_bars = 0
+        self.consec_sung_rest = 0
+        self.intro_redirects = 0
+        self.interlude_redirects = 0
+        self.interlude_exits = 0
         self._in_tail = False
+
+    def _emit_section(self, name):
+        text = f"% [left={self.left}q] {name}\n" if self.clocked else f"% {name}\n"
+        self.event = "section_redirect"
+        self.injections += 1
+        self.current_section = name.lower()
+        self.section_bars = 0
+        self.consec_sung_rest = 0
+        self.ready = False
+        return text
+
+    def _consume(self, line):
+        if self.anti_pad and line.startswith("%"):
+            m = SECTION_LINE.match(line)
+            if m:
+                self.current_section = m.group(1).lower().replace("prechorus", "pre-chorus")
+                self.section_bars = 0
+                self.consec_sung_rest = 0
+        prev_ins = self.ins
+        is_vocal_music = (
+            self.anti_pad
+            and len(self.header) >= 8
+            and self.voice == "Vocal"
+            and line
+            and not line.startswith(("L:", "Q:", "M:", "K:"))
+        )
+        out = super()._consume(line)
+        if is_vocal_music and self.current_section in SUNG and not self.error:
+            self.consec_sung_rest = _count_bar_rests(line, self.consec_sung_rest)
+        if out or not self.anti_pad or self.error or not self.ready:
+            return out
+        bars = self.ins - prev_ins
+        if bars <= 0:
+            return ""
+        self.section_bars += bars
+        # Rule 1: Cap intro to 4 bars for 55 < target_s <= 90s when lyrics have no [Intro].
+        if (
+            self.current_section == "intro"
+            and "intro" not in self.lyric_headers
+            and 55 < self.target_s <= 90
+            and self.section_bars >= 4
+            and self.R > self.W_close
+        ):
+            self.intro_redirects += 1
+            return self._emit_section(self.first_sung)
+        # Rule 2: Redirect >=3 consecutive rest-only bars in a sung section to % interlude (or % outro).
+        if (
+            self.current_section in SUNG
+            and self.consec_sung_rest >= 3
+            and not self.seen_outro
+        ):
+            if self.R > self.W_close:
+                self.interlude_redirects += 1
+                return self._emit_section("interlude")
+            if 0 < self.R <= self.W_close:
+                self.ready = False
+                self.outro_source = "injected"
+                self.current_section = "outro"
+                self.section_bars = 0
+                self.consec_sung_rest = 0
+                return self._emit("outro", outro(self.left))
+        # Rule 2b: Exit long >=8-bar interlude back to sung section if ample budget remains.
+        if (
+            self.current_section == "interlude"
+            and self.section_bars >= 8
+            and self.R > self.W_close
+        ):
+            self.interlude_exits += 1
+            return self._emit_section(self.resume_sung)
+        return ""
 
     def mask_end(self, step, limit):
         # R4.mask calls this before bans() on every draw, including the safety window.
@@ -36,7 +147,10 @@ class R5ClockGuard(R4ClockGuard):
         if self.voice and self.partial == "":
             return r5_vocab()["meter"]
         if self.partial.startswith("%") and not self.partial[1:].strip():
-            return section_bans(self.forbidden, self.R > self.W_close)
+            ids = section_bans(self.forbidden, self.R > self.W_close)
+            if self.anti_pad and "intro" not in self.lyric_headers and self.target_s <= 55:
+                return tuple(sorted(set(ids) | set(r5_vocab()["intro"])))
+            return ids
         return ()
 
     def sampled_end(self, step, limit):
@@ -49,3 +163,12 @@ class R5ClockGuard(R4ClockGuard):
 
     def force_end(self):
         return self.guarded and not self.error and self.ready and self.R <= 0
+
+    def report(self):
+        base = super().report()
+        return {
+            **base,
+            "intro_redirects": self.intro_redirects,
+            "interlude_redirects": self.interlude_redirects,
+            "interlude_exits": self.interlude_exits,
+        }
