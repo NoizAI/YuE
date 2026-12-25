@@ -26,7 +26,19 @@ def r5_vocab():
             token = tok.encode(space + word)[0]
             if tok.decode([token]).strip():
                 intro_ids.add(token)
-    return {**r4_vocab(), "meter": meter, "intro": tuple(sorted(intro_ids))}
+    tie = tuple(i for i in range(tok._enc.n_vocab) if "-" in tok.decode([i]))
+    return {**r4_vocab(), "meter": meter, "intro": tuple(sorted(intro_ids)), "tie": tie}
+
+
+def _partial_bars(partial):
+    total = 0
+    for raw in partial.split("|")[:-1]:
+        bar = raw.strip()
+        if not bar:
+            continue
+        m = re.fullmatch(r"Z(\d*)", bar)
+        total += int(m.group(1) or 1) if m else 1
+    return total
 
 
 def _count_bar_rests(line, consec):
@@ -76,6 +88,30 @@ class R5ClockGuard(R4ClockGuard):
         self.ready = False
         return text
 
+    def _intro_cap(self):
+        if not self.anti_pad or "intro" in self.lyric_headers:
+            return None
+        if self.target_s <= 55:
+            return 2
+        if self.target_s <= 90:
+            return 4
+        return None
+
+    def _ban_intro_tie(self):
+        cap = self._intro_cap()
+        if (
+            cap is None
+            or self.current_section != "intro"
+            or self.voice != "Ins"
+            or self.vocal_tie
+            or self.R <= self.W_close
+        ):
+            return False
+        needed = self.vocal - self.ins
+        if needed <= 0 or self.section_bars + needed < cap:
+            return False
+        return _partial_bars(self.partial) >= needed - 1
+
     def _consume(self, line):
         if self.anti_pad and line.startswith("%"):
             m = SECTION_LINE.match(line)
@@ -94,18 +130,18 @@ class R5ClockGuard(R4ClockGuard):
         out = super()._consume(line)
         if is_vocal_music and self.current_section in SUNG and not self.error:
             self.consec_sung_rest = _count_bar_rests(line, self.consec_sung_rest)
-        if out or not self.anti_pad or self.error or not self.ready:
+        if not self.anti_pad or self.error:
             return out
         bars = self.ins - prev_ins
-        if bars <= 0:
-            return ""
-        self.section_bars += bars
-        # Rule 1: Cap intro (2 bars for <=55s, 4 bars for 55-90s) when lyrics have no [Intro].
-        intro_cap = 2 if self.target_s <= 55 else (4 if self.target_s <= 90 else None)
+        if bars > 0:
+            self.section_bars += bars
+        if out or not self.ready or bars <= 0:
+            return out
+        # Rule 1: Cap intro (1 block / 2-bar threshold for <=55s, 4-bar for 55-90s) when lyrics have no [Intro].
+        intro_cap = self._intro_cap()
         if (
             intro_cap is not None
             and self.current_section == "intro"
-            and "intro" not in self.lyric_headers
             and self.section_bars >= intro_cap
             and self.R > self.W_close
         ):
@@ -145,11 +181,14 @@ class R5ClockGuard(R4ClockGuard):
     def bans(self):
         if not self.guarded or self.error or self._in_tail or len(self.header) < 8:
             return ()
-        if self.voice and self.partial == "":
-            return r5_vocab()["meter"]
         if self.partial.startswith("%") and not self.partial[1:].strip():
             return section_bans(self.forbidden, self.R > self.W_close)
-        return ()
+        bans = set()
+        if self.voice and self.partial == "":
+            bans.update(r5_vocab()["meter"])
+        if self._ban_intro_tie():
+            bans.update(r5_vocab()["tie"])
+        return tuple(sorted(bans))
 
     def sampled_end(self, step, limit):
         if self.error:

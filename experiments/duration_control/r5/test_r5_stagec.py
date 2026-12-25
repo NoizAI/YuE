@@ -25,13 +25,15 @@ class GuardTests(unittest.TestCase):
     def setUp(self):
         meter = ["M", " M", "M:", "M:4/4", "\t M:3/4", "More"]
         intro = ["intro", "Intro", " intro", " Intro", "INTRO", " INTRO"]
+        tie = ["-", "-|", "g2-|"]
         valid = list("ABCDEFGabcdefgmzZ|") + ['"Cm"', ' "C/G"z16', " z", " a", ":","\nM"]
-        pieces = meter + intro + valid
+        pieces = meter + intro + tie + valid
         tok = SimpleNamespace(_enc=SimpleNamespace(n_vocab=len(pieces)),
                               decode=lambda ids: pieces[ids[0]],
                               encode=lambda s: [pieces.index(s)])
         self.meter = tuple(range(len(meter)))
         self.intro = tuple(range(len(meter), len(meter) + len(intro)))
+        self.tie = tuple(range(len(meter) + len(intro), len(meter) + len(intro) + len(tie)))
         guard.r5_vocab.cache_clear()
         self.addCleanup(guard.r5_vocab.cache_clear)
         with patch.object(guard, "tokenizer", return_value=tok), \
@@ -39,6 +41,7 @@ class GuardTests(unittest.TestCase):
             vocab = guard.r5_vocab()
         self.assertEqual(vocab["meter"], self.meter)
         self.assertEqual(vocab["intro"], self.intro)
+        self.assertEqual(vocab["tie"], self.tie)
 
     def test_mask_and_real_parse_error(self):
         import numpy as np
@@ -110,7 +113,7 @@ class GuardTests(unittest.TestCase):
         self.assertTrue(g.clocked)
 
     def test_guard_v2_intro_cap_and_interlude_redirect(self):
-        # 1. target_s=45 allows intro (not banned) and caps it at 2 bars when lyrics have no [Intro]
+        # 1. target_s=45 allows intro, bans tie only on final bar of capped Ins block, and redirects cleanly
         for mode, expect_prefix in (("r5_guard_v2", "% [left="), ("base_guard_v5", "% chorus\n")):
             g45 = guard.R5ClockGuard(45, mode, "[Chorus]\nHello")
             g45.feed(HEADER)
@@ -128,6 +131,27 @@ class GuardTests(unittest.TestCase):
             self.assertIn("chorus", out45)
             self.assertEqual(g45.intro_redirects, 1)
             self.assertEqual(g45.current_section, "chorus")
+
+        # 1b. Final-bar tie ban on 4-bar intro block & section_bars increments even on open tie
+        g_tie = guard.R5ClockGuard(45, "r5_guard_v2", "[Chorus]\nHello")
+        g_tie.feed(HEADER)
+        g_tie.feed("% intro\n")
+        g_tie.feed('V: Vocal\nZ|"C"z16|"Am"z16|"F"z16|\nV: Ins\n')
+        for partial in ("", "e16|", "e16|"):
+            self.assertEqual(g_tie.feed(partial), "")
+            for t in self.tie:
+                self.assertNotIn(t, g_tie.bans())
+        self.assertEqual(g_tie.feed("e16|"), "")
+        for t in self.tie:
+            self.assertIn(t, g_tie.bans())
+        # Even if an open tie slips through (ready=False), section_bars must still accumulate.
+        g_open = guard.R5ClockGuard(45, "r5_guard_v2", "[Chorus]\nHello")
+        g_open.feed(HEADER)
+        g_open.feed("% intro\n")
+        self.assertEqual(g_open.feed('V: Vocal\nZ|"C"z16|"Am"z16|"F"z16|\nV: Ins\ne16|e16|e16|e16-|\n'), "")
+        self.assertFalse(g_open.ready)
+        self.assertEqual(g_open.section_bars, 4)
+        self.assertEqual(g_open.intro_redirects, 0)
 
         # 2. target_s=75 redirects intro after 4 bars to first sung section
         for mode, expect_prefix in (("r5_guard_v2", "% [left="), ("base_guard_v5", "% chorus\n")):
