@@ -26,8 +26,19 @@ def r5_vocab():
             token = tok.encode(space + word)[0]
             if tok.decode([token]).strip():
                 intro_ids.add(token)
+    interlude_ids = {
+        i for i in range(tok._enc.n_vocab)
+        if tok.decode([i]).lstrip(" ").casefold().startswith(("inter", "inst"))
+    }
+    for word in ("interlude", "Interlude", "INTERLUDE", "instrumental", "Instrumental", "INSTRUMENTAL"):
+        for space in ("", " "):
+            token = tok.encode(space + word)[0]
+            piece = tok.decode([token]).lstrip(" ").casefold()
+            if piece and not "intro".startswith(piece):
+                interlude_ids.add(token)
     tie = tuple(i for i in range(tok._enc.n_vocab) if "-" in tok.decode([i]))
-    return {**r4_vocab(), "meter": meter, "intro": tuple(sorted(intro_ids)), "tie": tie}
+    return {**r4_vocab(), "meter": meter, "intro": tuple(sorted(intro_ids)),
+            "interlude": tuple(sorted(interlude_ids)), "tie": tie}
 
 
 def _partial_bars(partial):
@@ -97,20 +108,28 @@ class R5ClockGuard(R4ClockGuard):
             return 4
         return None
 
-    def _ban_intro_tie(self):
-        cap = self._intro_cap()
-        if (
-            cap is None
-            or self.current_section != "intro"
-            or self.voice != "Ins"
-            or self.vocal_tie
-            or self.R <= self.W_close
-        ):
+    def _ban_boundary_tie(self):
+        if not self.anti_pad or self.voice != "Ins" or self.vocal_tie or self.Q_total is None:
             return False
         needed = self.vocal - self.ins
-        if needed <= 0 or self.section_bars + needed < cap:
+        if needed <= 0 or _partial_bars(self.partial) < needed - 1:
             return False
-        return _partial_bars(self.partial) >= needed - 1
+        n, d = self.meters["Ins"]
+        next_R = self.R - Fraction(4 * n * needed, d)
+        # 1. Entering closing / outro / end window (prevents dangling ties blocking outro or force_end).
+        if next_R <= max(8, self.W_close / 2):
+            return True
+        # 2. Intro cap due on this block.
+        cap = self._intro_cap()
+        if cap is not None and self.current_section == "intro" and self.section_bars + needed >= cap and next_R > self.W_close:
+            return True
+        # 3. Sung-rest redirect due on this block (Rule 2).
+        if self.current_section in SUNG and self.consec_sung_rest >= 3 and not self.seen_outro:
+            return True
+        # 4. Long interlude exit due on this block (Rule 2b).
+        if self.current_section == "interlude" and self.section_bars + needed >= 8 and next_R > self.W_close:
+            return True
+        return False
 
     def _consume(self, line):
         if self.anti_pad and line.startswith("%"):
@@ -155,7 +174,12 @@ class R5ClockGuard(R4ClockGuard):
         ):
             if self.R > self.W_close:
                 self.interlude_redirects += 1
-                return self._emit_section("interlude")
+                target = (
+                    self.resume_sung
+                    if (self.target_s <= 55 and "interlude" not in self.lyric_headers)
+                    else "interlude"
+                )
+                return self._emit_section(target)
             if 0 < self.R <= self.W_close:
                 self.ready = False
                 self.outro_source = "injected"
@@ -182,11 +206,14 @@ class R5ClockGuard(R4ClockGuard):
         if not self.guarded or self.error or self._in_tail or len(self.header) < 8:
             return ()
         if self.partial.startswith("%") and not self.partial[1:].strip():
-            return section_bans(self.forbidden, self.R > self.W_close)
+            ids = section_bans(self.forbidden, self.R > self.W_close)
+            if self.anti_pad and self.target_s <= 55 and "interlude" not in self.lyric_headers:
+                return tuple(sorted(set(ids) | set(r5_vocab()["interlude"])))
+            return ids
         bans = set()
         if self.voice and self.partial == "":
             bans.update(r5_vocab()["meter"])
-        if self._ban_intro_tie():
+        if self._ban_boundary_tie():
             bans.update(r5_vocab()["tie"])
         return tuple(sorted(bans))
 

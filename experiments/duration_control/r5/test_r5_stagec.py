@@ -25,15 +25,21 @@ class GuardTests(unittest.TestCase):
     def setUp(self):
         meter = ["M", " M", "M:", "M:4/4", "\t M:3/4", "More"]
         intro = ["intro", "Intro", " intro", " Intro", "INTRO", " INTRO"]
+        interlude = [
+            "interlude", "Interlude", " interlude", " Interlude", "INTERLUDE", " INTERLUDE",
+            "instrumental", "Instrumental", " instrumental", " Instrumental", "INSTRUMENTAL", " INSTRUMENTAL",
+        ]
         tie = ["-", "-|", "g2-|"]
         valid = list("ABCDEFGabcdefgmzZ|") + ['"Cm"', ' "C/G"z16', " z", " a", ":","\nM"]
-        pieces = meter + intro + tie + valid
+        pieces = meter + intro + interlude + tie + valid
         tok = SimpleNamespace(_enc=SimpleNamespace(n_vocab=len(pieces)),
                               decode=lambda ids: pieces[ids[0]],
                               encode=lambda s: [pieces.index(s)])
         self.meter = tuple(range(len(meter)))
         self.intro = tuple(range(len(meter), len(meter) + len(intro)))
-        self.tie = tuple(range(len(meter) + len(intro), len(meter) + len(intro) + len(tie)))
+        self.interlude = tuple(range(len(meter) + len(intro), len(meter) + len(intro) + len(interlude)))
+        self.tie = tuple(range(len(meter) + len(intro) + len(interlude),
+                               len(meter) + len(intro) + len(interlude) + len(tie)))
         guard.r5_vocab.cache_clear()
         self.addCleanup(guard.r5_vocab.cache_clear)
         with patch.object(guard, "tokenizer", return_value=tok), \
@@ -41,6 +47,8 @@ class GuardTests(unittest.TestCase):
             vocab = guard.r5_vocab()
         self.assertEqual(vocab["meter"], self.meter)
         self.assertEqual(vocab["intro"], self.intro)
+        self.assertEqual(vocab["interlude"], self.interlude)
+        self.assertTrue(set(self.intro).isdisjoint(self.interlude))
         self.assertEqual(vocab["tie"], self.tie)
 
     def test_mask_and_real_parse_error(self):
@@ -113,16 +121,18 @@ class GuardTests(unittest.TestCase):
         self.assertTrue(g.clocked)
 
     def test_guard_v2_intro_cap_and_interlude_redirect(self):
-        # 1. target_s=45 allows intro, bans tie only on final bar of capped Ins block, and redirects cleanly
+        # 1. target_s=45 allows intro, bans interlude (without [Interlude]), and caps intro cleanly
         for mode, expect_prefix in (("r5_guard_v2", "% [left="), ("base_guard_v5", "% chorus\n")):
             g45 = guard.R5ClockGuard(45, mode, "[Chorus]\nHello")
             g45.feed(HEADER)
             g45.feed("%")
             with patch.object(guard, "section_bans", return_value=(77,)):
                 bans = g45.bans()
-            self.assertEqual(bans, (77,))
+            self.assertIn(77, bans)
             for i in self.intro:
                 self.assertNotIn(i, bans)
+            for il in self.interlude:
+                self.assertIn(il, bans)
             g45.feed(" intro\n")
             self.assertEqual(g45.feed('V: Vocal\n"C"z16|\nV: Ins\nZ1|\n'), "")
             self.assertEqual(g45.intro_redirects, 0)
@@ -132,7 +142,32 @@ class GuardTests(unittest.TestCase):
             self.assertEqual(g45.intro_redirects, 1)
             self.assertEqual(g45.current_section, "chorus")
 
-        # 1b. Final-bar tie ban on 4-bar intro block & section_bars increments even on open tie
+        # 1a. target_s=45 WITH [Interlude] and target_s=75 do NOT ban interlude
+        for tgt, lyr in ((45, "[Chorus]\nHi\n[Interlude]\n[Chorus]\nBye"), (75, "[Chorus]\nHello")):
+            ga = guard.R5ClockGuard(tgt, "r5_guard_v2", lyr)
+            ga.feed(HEADER)
+            ga.feed("%")
+            with patch.object(guard, "section_bans", return_value=(77,)):
+                bans = ga.bans()
+            self.assertEqual(bans, (77,))
+            for il in self.interlude:
+                self.assertNotIn(il, bans)
+
+        # 1b. Rule 2 on target_s=45 without [Interlude] redirects sung rest to resume_sung (chorus), not interlude
+        g45r = guard.R5ClockGuard(45, "r5_guard_v2", "[Verse]\nA\n\n[Chorus]\nB")
+        g45r.feed(HEADER)  # 45s @ 120 BPM = 90q, W_close=22.5
+        g45r.feed("% verse\n")
+        g45r.feed('V: Vocal\n"C"c4d4e4f4|"C"z16|"C"z16|"C"z16|\nV: Ins\n')
+        # (b) Boundary tie ban triggers on final bar of Ins when consec_sung_rest >= 3
+        g45r.feed("e16|e16|e16|")
+        for t in self.tie:
+            self.assertIn(t, g45r.bans())
+        out45r = g45r.feed("e16|\n")
+        self.assertEqual(out45r, "% [left=74q] chorus\n")
+        self.assertEqual(g45r.interlude_redirects, 1)
+        self.assertEqual(g45r.current_section, "chorus")
+
+        # 1c. Final-bar tie ban on (a) 4-bar intro block, (c) closing/end window, & open tie accumulation
         g_tie = guard.R5ClockGuard(45, "r5_guard_v2", "[Chorus]\nHello")
         g_tie.feed(HEADER)
         g_tie.feed("% intro\n")
@@ -144,6 +179,15 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(g_tie.feed("e16|"), "")
         for t in self.tie:
             self.assertIn(t, g_tie.bans())
+        # (c) Near closing / end window (next_R <= max(8, W_close / 2))
+        g_close = guard.R5ClockGuard(45, "r5_guard_v2", "[Chorus]\nHello")
+        g_close.feed(HEADER)  # Q_total=90, W_close=22.5 -> threshold 11.25
+        g_close.feed("% chorus\n")
+        g_close.elapsed_q = 76
+        g_close.vocal = g_close.ins = 19
+        g_close.feed('V: Vocal\n"C"c16|\nV: Ins\n')  # needed=1 -> next_R=10 <= 11.25
+        for t in self.tie:
+            self.assertIn(t, g_close.bans())
         # Even if an open tie slips through (ready=False), section_bars must still accumulate.
         g_open = guard.R5ClockGuard(45, "r5_guard_v2", "[Chorus]\nHello")
         g_open.feed(HEADER)
