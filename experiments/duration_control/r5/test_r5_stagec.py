@@ -36,10 +36,12 @@ class GuardTests(unittest.TestCase):
                               decode=lambda ids: pieces[ids[0]],
                               encode=lambda s: [pieces.index(s)])
         self.meter = tuple(range(len(meter)))
-        self.intro = tuple(range(len(meter), len(meter) + len(intro)))
-        self.interlude = tuple(range(len(meter) + len(intro), len(meter) + len(intro) + len(interlude)))
-        self.tie = tuple(range(len(meter) + len(intro) + len(interlude),
-                               len(meter) + len(intro) + len(interlude) + len(tie)))
+        off = len(meter)
+        self.intro = tuple(range(off, off + len(intro)))
+        off += len(intro)
+        self.interlude = tuple(range(off, off + len(interlude)))
+        off += len(interlude)
+        self.tie = tuple(range(off, off + len(tie)))
         guard.r5_vocab.cache_clear()
         self.addCleanup(guard.r5_vocab.cache_clear)
         with patch.object(guard, "tokenizer", return_value=tok), \
@@ -229,6 +231,35 @@ class GuardTests(unittest.TestCase):
         out_o = g_end.feed('V: Vocal\nZ4|\nV: Ins\nZ4|\n')  # R=8 <= W_close
         self.assertEqual(out_o, "% outro\n")
         self.assertEqual(g_end.outro_source, "injected")
+
+        # 5. base_guard_v5: vocal tie ban when R<=16, early 1-block outro, suppress late outro & force_end at R<=4
+        gk = guard.R5ClockGuard(60, "base_guard_v5", "[Chorus]\nHi")
+        gk.feed(HEADER)  # Q_total=120
+        gk.feed("% chorus\nV: Vocal\n")
+        for t_id in self.tie:
+            self.assertNotIn(t_id, gk.bans())
+        gk.elapsed_q = 104  # R=16 -> vocal tie banned
+        gk.vocal = gk.ins = 26
+        for t_id in self.tie:
+            self.assertIn(t_id, gk.bans())
+        # Early 1-block outro injection when 4 < R <= 16
+        ge = guard.R5ClockGuard(60, "base_guard_v5", "[Chorus]\nHi")
+        ge.feed(HEADER)  # Q_total=120, 4/4 block_q_est=16
+        ge.feed("% chorus\n")
+        ge.elapsed_q = 92
+        ge.vocal = ge.ins = 23
+        self.assertEqual(ge.feed('V: Vocal\n"C"c16|"C"c16|"C"c16|"C"c16|\nV: Ins\nZ4|\n'), "% outro\n")  # R=12
+        self.assertEqual(ge.outro_source, "injected")
+        # Suppress late % outro when R <= 4 and force_end at R <= 4
+        gl = guard.R5ClockGuard(60, "base_guard_v5", "[Chorus]\nHi")
+        gl.feed(HEADER)  # Q_total=120
+        gl.feed("% chorus\n")
+        gl.elapsed_q = 100
+        gl.vocal = gl.ins = 25
+        self.assertEqual(gl.feed('V: Vocal\n"C"c16|"C"c16|"C"c16|"C"c16|\nV: Ins\nZ4|\n'), "")  # R=4
+        self.assertIsNone(gl.outro_source)
+        self.assertTrue(gl.ready)
+        self.assertTrue(gl.force_end())
 
 
 class DataTests(unittest.TestCase):

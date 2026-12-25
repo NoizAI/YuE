@@ -109,7 +109,11 @@ class R5ClockGuard(R4ClockGuard):
         return None
 
     def _ban_boundary_tie(self):
-        if not self.anti_pad or self.voice != "Ins" or self.vocal_tie or self.Q_total is None:
+        if not self.anti_pad or self.Q_total is None:
+            return False
+        if self.voice == "Vocal":
+            return self.R <= 16
+        if self.voice != "Ins" or self.vocal_tie:
             return False
         needed = self.vocal - self.ins
         if needed <= 0 or _partial_bars(self.partial) < needed - 1:
@@ -146,9 +150,16 @@ class R5ClockGuard(R4ClockGuard):
             and line
             and not line.startswith(("L:", "Q:", "M:", "K:"))
         )
+        prev_outro = self.outro_source
+        prev_inj = self.injections
         out = super()._consume(line)
         if is_vocal_music and self.current_section in SUNG and not self.error:
             self.consec_sung_rest = _count_bar_rests(line, self.consec_sung_rest)
+        if self.anti_pad and not self.clocked and not self.error and out == "% outro\n" and self.R <= 4:
+            self.outro_source = prev_outro
+            self.injections = prev_inj
+            self.ready = True
+            out = ""
         if not self.anti_pad or self.error:
             return out
         bars = self.ins - prev_ins
@@ -156,6 +167,17 @@ class R5ClockGuard(R4ClockGuard):
             self.section_bars += bars
         if out or not self.ready or bars <= 0:
             return out
+        # For unclocked Base, inject % outro when ~1 natural 4-bar block remains so outro lands near R=0.
+        if not self.clocked and not self.seen_outro:
+            n, d = self.meters["Ins"]
+            block_q_est = Fraction(4 * n * 4, d)
+            if 4 < self.R <= max(block_q_est, self.W_close / 2):
+                self.ready = False
+                self.outro_source = "injected"
+                self.current_section = "outro"
+                self.section_bars = 0
+                self.consec_sung_rest = 0
+                return self._emit("outro", outro(self.left))
         # Rule 1: Cap intro (1 block / 2-bar threshold for <=55s, 4-bar for 55-90s) when lyrics have no [Intro].
         intro_cap = self._intro_cap()
         if (
@@ -180,7 +202,7 @@ class R5ClockGuard(R4ClockGuard):
                     else "interlude"
                 )
                 return self._emit_section(target)
-            if 0 < self.R <= self.W_close:
+            if (4 if not self.clocked else 0) < self.R <= self.W_close:
                 self.ready = False
                 self.outro_source = "injected"
                 self.current_section = "outro"
@@ -226,7 +248,8 @@ class R5ClockGuard(R4ClockGuard):
             self.end_reason = "sampled_abc_end"
 
     def force_end(self):
-        return self.guarded and not self.error and self.ready and self.R <= 0
+        end_thr = 4 if (self.anti_pad and not self.clocked) else 0
+        return self.guarded and not self.error and self.ready and self.R <= end_thr
 
     def report(self):
         base = super().report()
