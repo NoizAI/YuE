@@ -131,6 +131,71 @@ class R7Tests(unittest.TestCase):
             self.assertEqual(summary["replay"], round(5 * 0.25 / 0.75))
             self.assertEqual(summary["train"], summary["cond"] + summary["replay"])
 
+    def test_midsong_intro_ban_and_bo_score_v2(self):
+        import r5_guard
+        import r7_eval_v6 as v6
+
+        fake_vocab = {"intro": (101, 102), "interlude": (201, 202), "meter": (301,), "tie": (401,)}
+        with patch.object(r5_guard, "r5_vocab", return_value=fake_vocab), \
+             patch.object(r5_guard, "section_bans", return_value=(999,)):
+            g = r5_guard.R5ClockGuard(45, "base_guard_v5", "[Chorus]\nhi\n[Outro]\nbye")
+            for line in (
+                "X:1\n", "T:\n", "M:4/4\n", "L:1/16\n", "Q:1/4=120\n",
+                'V: Vocal clef=treble name="Vocal Melody" snm="Vocal"\n',
+                'V: Ins clef=treble name="Ins Melody" snm="Inst."\n',
+                "K:C\n",
+            ):
+                g.feed(line)
+            self.assertFalse(g.seen_section)
+            g.partial = "%"
+            # Before any section or bars, intro is allowed; short-song interlude is banned.
+            bans_before = set(g.bans())
+            self.assertNotIn(101, bans_before)
+            self.assertTrue({201, 202}.issubset(bans_before))
+            g.partial = ""
+            g.feed("% chorus\n")
+            self.assertTrue(g.seen_section)
+            g.partial = "%"
+            bans_after = set(g.bans())
+            self.assertTrue({101, 102}.issubset(bans_after))
+            # Long song with [Interlude]: mid-song intro banned, interlude NOT banned.
+            gl = r5_guard.R5ClockGuard(150, "base_guard_v5", "[Verse]\nhi\n[Interlude]\n[Outro]\nbye")
+            gl.header = ["X:1"] * 8
+            gl.W_close = 32
+            gl.seen_section = True
+            gl.partial = "%"
+            bans_long = set(gl.bans())
+            self.assertTrue({101, 102}.issubset(bans_long))
+            self.assertNotIn(201, bans_long)
+
+        # Test bo_score_v2 catches mid-song intro & sparse notes vs clean chorus score.
+        prompt = dict(target_s=45, language="Mandarin", lyrics="[Chorus]\n我还爱你眼泪变得甜蜜\n[Outro]\n说爱你")
+        bad_loop_abc = (
+            'X:1\nT:\nM:4/4\nL:1/16\nQ:1/4=133\nK:A\n'
+            '% chorus\nV: Vocal\n"A"c4d4e4f4|\nV: Ins\nZ|\n'
+            '% intro\nV: Vocal\n"A"c4d4e4f4|\nV: Ins\nZ|\n'
+        )
+        sparse_abc = (
+            'X:1\nT:\nM:4/4\nL:1/16\nQ:1/4=133\nK:A\n'
+            '% chorus\nV: Vocal\n"A"c4z12|\nV: Ins\nZ|\n'
+        )
+        clean_abc = (
+            'X:1\nT:\nM:4/4\nL:1/16\nQ:1/4=133\nK:A\n'
+            '% chorus\nV: Vocal\n"A"c2d2e2f2g2a2b2c2|\nV: Ins\nZ|\n'
+            '% outro\nV: Vocal\n"A"c2d2e2f2z8|\nV: Ins\nZ|\n'
+        )
+        self.assertTrue(v6.has_midsong_intro(bad_loop_abc))
+        self.assertFalse(v6.has_midsong_intro(clean_abc))
+        self.assertEqual(v6.vocal_note_count(clean_abc), 12)
+        base = dict(abc_valid=True, truncated=False, T_abc=45.0, motif_repetition=0.30,
+                    vocal_sung_pct=0.70, max_consec_sung_rest=1, seen_outro=True,
+                    section_alignment=1.0, mean_base_nll=0.2)
+        s_clean = v6.bo_score_v2(prompt, dict(base, stripped_abc=clean_abc))
+        s_loop = v6.bo_score_v2(prompt, dict(base, stripped_abc=bad_loop_abc, motif_repetition=0.68))
+        s_sparse = v6.bo_score_v2(prompt, dict(base, stripped_abc=sparse_abc))
+        self.assertLess(s_clean, s_sparse)
+        self.assertLess(s_sparse, s_loop)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,7 +24,8 @@ def r5_vocab():
     for word in ("intro", "Intro", "INTRO"):
         for space in ("", " "):
             token = tok.encode(space + word)[0]
-            if tok.decode([token]).strip():
+            piece = tok.decode([token]).lstrip(" ").casefold()
+            if piece and not "interlude".startswith(piece) and not "instrumental".startswith(piece):
                 intro_ids.add(token)
     interlude_ids = {
         i for i in range(tok._enc.n_vocab)
@@ -82,6 +83,7 @@ class R5ClockGuard(R4ClockGuard):
         self.first_sung = next((s for s in ordered if s in SUNG), "verse")
         self.resume_sung = next((s for s in ordered if s == "chorus"), self.first_sung)
         self.current_section = None
+        self.seen_section = False
         self.section_bars = 0
         self.consec_sung_rest = 0
         self.intro_redirects = 0
@@ -94,6 +96,7 @@ class R5ClockGuard(R4ClockGuard):
         self.event = "section_redirect"
         self.injections += 1
         self.current_section = name.lower()
+        self.seen_section = True
         self.section_bars = 0
         self.consec_sung_rest = 0
         self.ready = False
@@ -140,6 +143,7 @@ class R5ClockGuard(R4ClockGuard):
             m = SECTION_LINE.match(line)
             if m:
                 self.current_section = m.group(1).lower().replace("prechorus", "pre-chorus")
+                self.seen_section = True
                 self.section_bars = 0
                 self.consec_sung_rest = 0
         prev_ins = self.ins
@@ -228,10 +232,13 @@ class R5ClockGuard(R4ClockGuard):
         if not self.guarded or self.error or self._in_tail or len(self.header) < 8:
             return ()
         if self.partial.startswith("%") and not self.partial[1:].strip():
-            ids = section_bans(self.forbidden, self.R > self.W_close)
-            if self.anti_pad and self.target_s <= 55 and "interlude" not in self.lyric_headers:
-                return tuple(sorted(set(ids) | set(r5_vocab()["interlude"])))
-            return ids
+            ids = set(section_bans(self.forbidden, self.R > self.W_close))
+            if self.anti_pad:
+                if self.target_s <= 55 and "interlude" not in self.lyric_headers:
+                    ids.update(r5_vocab()["interlude"])
+                if self.seen_section or self.ins > 0:
+                    ids.update(r5_vocab()["intro"])
+            return tuple(sorted(ids))
         bans = set()
         if self.voice and self.partial == "":
             bans.update(r5_vocab()["meter"])
