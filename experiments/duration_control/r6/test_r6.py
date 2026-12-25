@@ -232,6 +232,29 @@ class R6Tests(unittest.TestCase):
         self.assertTrue(np.all(a.weights[~a.kl_mask] > 0))
         self.assertGreater(a.counts[3], 0)
         self.assertTrue(np.any(~cond[3] & (cond[2] == 0)))
+        # Verify the '%' immediately after the forced budget clock is structural (types==1, kl==False).
+        raw_tokens = cond[0].tolist()
+        raw_text = "".join(chr(t) if 0 <= t < 128 else "?" for t in raw_tokens)
+        b_start = raw_text.index("% [budget:")
+        budget_end = raw_text.index("\n", b_start)
+        post_idx = budget_end + 1
+        self.assertEqual(chr(raw_tokens[post_idx]), "%")
+        self.assertEqual(int(cond[2][post_idx]), 1)
+        self.assertFalse(bool(cond[3][post_idx]))
+        # Verify unclocked annotation keeps [Duration] prompt, injects zero clocks, marks sections & ABC_END.
+        with patch.object(train, "tokenizer", return_value=TOK):
+            unclk = train.annotate_r6(p, w, unclocked=True)
+        unclk_text = "".join(chr(t) if 0 <= t < 128 else "?" for t in unclk[0].tolist())
+        self.assertIn("[Duration]", unclk_text)
+        self.assertNotIn("[budget:", unclk_text)
+        self.assertNotIn("[left=", unclk_text)
+        self.assertEqual(int(unclk[2][-1]), 3)
+        self.assertFalse(bool(unclk[3][-1]))
+        sec_idx = unclk_text.index("% verse")
+        self.assertEqual(int(unclk[2][sec_idx]), 1)
+        self.assertFalse(bool(unclk[3][sec_idx]))
+        self.assertTrue(np.any(unclk[3] & (unclk[2] == 0)))
+        self.assertFalse(np.any(unclk[3] & (unclk[2] != 0)))
         both = train.pack([cond, replay])
         self.assertEqual(len(both.idx), len(a.idx) + len(b.idx))
         self.assertEqual(both.positions[0, len(cond[0])], 0)
@@ -245,19 +268,20 @@ class R6Tests(unittest.TestCase):
         self.assertEqual(train.parse_args(["--run-name", "x"]).replay_ce_weight, 0.)
 
     def test_pipeline_configs(self):
-        expected = [(16, 8, 16, 4e-5, 0., .25, 0.), (16, 8, 16, 4e-5, .15, .25, 0.),
-                    (20, 4, 8, 6e-5, .15, .25, 0.), (16, 8, 16, 3e-5, .25, 0., .25)]
-        self.assertEqual(list(pipeline.ARMS), ["R6-A", "R6-B", "R6-C", "R6-D"])
-        for k, arm in enumerate(pipeline.ARMS):
+        expected = [(16, 8, 16, 4e-5, 0., .25, 0., 3, False),
+                    (16, 8, 16, 4e-5, .15, .25, 0., 3, False),
+                    (20, 4, 8, 6e-5, .15, .25, 0., 3, False),
+                    (16, 8, 16, 3e-5, .25, 0., .25, 3, False)]
+        for k, arm in enumerate(("R6-A", "R6-B", "R6-C", "R6-D")):
             self.assertEqual(pipeline.ARMS[arm]["gpu"], k)
             cmd, eval_cmd = pipeline.commands(arm)
             config = train.parse_args(cmd[2:])
-            start, rank, alpha, lr, w0, beta, replay = expected[k]
+            start, rank, alpha, lr, w0, beta, replay, epochs, unclocked = expected[k]
             self.assertEqual((config.start_layer, config.rank, config.alpha, config.lr,
-                              config.beta, config.replay_ce_weight), (start, rank, alpha, lr, beta, replay))
+                              config.beta, config.replay_ce_weight, config.epochs, config.unclocked),
+                             (start, rank, alpha, lr, beta, replay, epochs, unclocked))
             self.assertEqual(train.parse_weights(config.weights), (w0, 1.5, 4., 8.))
             self.assertEqual(config.target_scope, "attn")
-            self.assertEqual(config.epochs, 3)
             self.assertIn("--save-every-epoch", cmd)
             self.assertEqual(evaluate.parse_args(eval_cmd[2:]).run_dir, config.out_dir)
             env = pipeline.worker_env(k, self.root)
@@ -267,9 +291,26 @@ class R6Tests(unittest.TestCase):
             self.assertNotIn("/dev/shm", env["R6_CACHE_ROOT"])
             for var in ("TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR", "TMPDIR"):
                 self.assertEqual(Path(env[var]).parent, cache)
-        parsed = pipeline.parse_args(["--skip-data", "--only-arms", "R6-A,R6-C"])
+        r61_expected = [
+            ("R6.1-A", 0, 0, "attn", 8, 16, 5e-5, (.15, 2., 4., 8.), .20, 0., 4, False),
+            ("R6.1-B", 1, 16, "full", 8, 16, 5e-5, (.15, 2., 4., 8.), .20, 0., 4, False),
+            ("R6.1-C", 2, 0, "attn", 4, 8, 6e-5, (.15, 2., 4., 8.), .10, 0., 4, False),
+            ("R6.1-D", 3, 16, "attn", 8, 16, 4e-5, (.50, 2., 4., 8.), .20, 0., 4, True),
+        ]
+        self.assertEqual(pipeline.parse_args(["--skip-data"]).only_arms, list(pipeline.DEFAULT_ARMS))
+        for arm, gpu, start, scope, rank, alpha, lr, weights, beta, replay, epochs, unclocked in r61_expected:
+            self.assertEqual(pipeline.ARMS[arm]["gpu"], gpu)
+            cmd, eval_cmd = pipeline.commands(arm)
+            config = train.parse_args(cmd[2:])
+            self.assertEqual((config.start_layer, config.target_scope, config.rank, config.alpha,
+                              config.lr, config.beta, config.replay_ce_weight, config.epochs, config.unclocked),
+                             (start, scope, rank, alpha, lr, beta, replay, epochs, unclocked))
+            self.assertEqual(train.parse_weights(config.weights), weights)
+            ev_cfg = evaluate.parse_args(eval_cmd[2:])
+            self.assertEqual(ev_cfg.unclocked, unclocked)
+        parsed = pipeline.parse_args(["--skip-data", "--only-arms", "R6.1-A,R6.1-C"])
         self.assertTrue(parsed.skip_data)
-        self.assertEqual(parsed.only_arms, ["R6-A", "R6-C"])
+        self.assertEqual(parsed.only_arms, ["R6.1-A", "R6.1-C"])
         for statuses, outcome in ((["ok"]*4, "ok"), (["failed"]*4, "failed"),
                                   (["ok", "failed"], "partial"), (["partial"], "partial")):
             self.assertEqual(pipeline.final_status({i: dict(status=s) for i, s in enumerate(statuses)}),
@@ -319,7 +360,9 @@ class R6Tests(unittest.TestCase):
     def test_evaluation_handoff(self):
         # Exercise the real panel order, rank, slope, aggregation and report path.
         calls = []
-        args = SimpleNamespace(run_dir=self.root, arm_name="R6-C", data_dir=self.root)
+        args = SimpleNamespace(run_dir=self.root, arm_name="R6-C", data_dir=self.root, unclocked=False)
+        for e in range(1, 4):
+            (self.root / "checkpoints" / f"epoch{e}").mkdir(parents=True, exist_ok=True)
         common.save(self.root / "training.json", dict(
             trainable_params=200, start_layer=20, target_scope="attn", rank=4, alpha=8,
             beta=.25, weights=[.15, 1.5, 4., 8.],
@@ -349,10 +392,11 @@ class R6Tests(unittest.TestCase):
             return scores, scores
 
         cpu = SimpleNamespace(cuda=SimpleNamespace(device_count=lambda: 1))
-        with patch.dict(sys.modules, torch=cpu), patch.multiple(
+        with patch.dict(sys.modules, torch=cpu), patch.object(
+                evaluate, "plans", plans), patch.multiple(
                 evaluate.ev, probe_batches=lambda _: [], model_for=lambda _, e: e,
                 probe=lambda e, _: dict(mean_p_abc_end_given_0q=.8 if e == "epoch2" else .6),
-                plans=plans, release_cuda=lambda: None, audio_eval=audio_eval, transcribe=transcribe):
+                release_cuda=lambda: None, audio_eval=audio_eval, transcribe=transcribe):
             evaluate.run(args)
         result = common.read(self.root / "summary.json")
         self.assertEqual(calls, [(f"epoch{i}", "clock_only", 24) for i in range(1, 4)] +
@@ -472,6 +516,16 @@ class R6Tests(unittest.TestCase):
                     decode.dp, ABC_END=1, admit=lambda *a: (3, {})):
             result = decode.symbolic_batch_with_nll(model, prompts, "base_guard_v5")
             untracked = decode.symbolic_batch_with_nll(model, prompts, "base_guard_v5", track_nll=False)
+            seen_prompts = []
+            def capture_prompt(p, tok, duration):
+                seen_prompts.append(duration)
+                return [0]
+            with patch.object(decode, "prompt_ids", capture_prompt):
+                po = decode.symbolic_batch_with_nll(model, prompts, "prompt_only", track_nll=False)
+                pg = decode.symbolic_batch_with_nll(model, prompts, "prompt_guard_v5", track_nll=False)
+        self.assertEqual(len(po), 3)
+        self.assertEqual(len(pg), 3)
+        self.assertEqual(seen_prompts, [True]*8)
         self.assertEqual(len(result), 3)
         self.assertIsNone(result[0]["mean_base_nll"])
         self.assertAlmostEqual(result[1]["mean_base_nll"], math.log(4))

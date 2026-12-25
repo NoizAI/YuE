@@ -21,28 +21,46 @@ STAGGER = 5
 INTERVAL = 10
 DATA_CMD = [sys.executable, str(HERE / "r6_gen_bo_data.py")]
 
+DEFAULT_ARMS = ("R6.1-A", "R6.1-B", "R6.1-C", "R6.1-D")
+
 ARMS = {
     "R6-A": dict(gpu=0, start_layer=16, target_scope="attn", rank=8, alpha=16, lr=4e-5,
-                 weights="0.0,1.5,4.0,8.0", beta=.25, replay_ce_weight=0.),
+                 weights="0.0,1.5,4.0,8.0", beta=.25, replay_ce_weight=0., epochs=3, unclocked=False),
     "R6-B": dict(gpu=1, start_layer=16, target_scope="attn", rank=8, alpha=16, lr=4e-5,
-                 weights="0.15,1.5,4.0,8.0", beta=.25, replay_ce_weight=0.),
+                 weights="0.15,1.5,4.0,8.0", beta=.25, replay_ce_weight=0., epochs=3, unclocked=False),
     "R6-C": dict(gpu=2, start_layer=20, target_scope="attn", rank=4, alpha=8, lr=6e-5,
-                 weights="0.15,1.5,4.0,8.0", beta=.25, replay_ce_weight=0.),
+                 weights="0.15,1.5,4.0,8.0", beta=.25, replay_ce_weight=0., epochs=3, unclocked=False),
     "R6-D": dict(gpu=3, start_layer=16, target_scope="attn", rank=8, alpha=16, lr=3e-5,
-                 weights="0.25,1.5,4.0,8.0", beta=0., replay_ce_weight=.25),
+                 weights="0.25,1.5,4.0,8.0", beta=0., replay_ce_weight=.25, epochs=3, unclocked=False),
+    "R6.1-A": dict(gpu=0, start_layer=0, target_scope="attn", rank=8, alpha=16, lr=5e-5,
+                   weights="0.15,2.0,4.0,8.0", beta=.20, replay_ce_weight=0., epochs=4, unclocked=False),
+    "R6.1-B": dict(gpu=1, start_layer=16, target_scope="full", rank=8, alpha=16, lr=5e-5,
+                   weights="0.15,2.0,4.0,8.0", beta=.20, replay_ce_weight=0., epochs=4, unclocked=False),
+    "R6.1-C": dict(gpu=2, start_layer=0, target_scope="attn", rank=4, alpha=8, lr=6e-5,
+                   weights="0.15,2.0,4.0,8.0", beta=.10, replay_ce_weight=0., epochs=4, unclocked=False),
+    "R6.1-D": dict(gpu=3, start_layer=16, target_scope="attn", rank=8, alpha=16, lr=4e-5,
+                   weights="0.50,2.0,4.0,8.0", beta=.20, replay_ce_weight=0., epochs=4, unclocked=True),
 }
 
 
 def commands(arm):
+    cfg = ARMS[arm]
+    epochs = cfg.get("epochs", 3)
+    unclocked = cfg.get("unclocked", False)
     folder = str(RUNS / arm)
     shared = ["--data-dir", str(CLEAN_BO)]
     train = [sys.executable, str(HERE / "r6_train_lora.py"), "--run-name", arm,
-             "--out-dir", folder, *shared, "--epochs", "3", "--save-every-epoch"]
-    for k, v in ARMS[arm].items():
-        if k != "gpu":
-            train.extend(["--" + k.replace("_", "-"), str(v)])
+             "--out-dir", folder, *shared, "--epochs", str(epochs), "--save-every-epoch"]
+    for k, v in cfg.items():
+        if k in ("gpu", "epochs", "unclocked"):
+            continue
+        train.extend(["--" + k.replace("_", "-"), str(v)])
+    if unclocked:
+        train.append("--unclocked")
     evaluate = [sys.executable, str(HERE / "r6_eval_run.py"), "--arm-name", arm,
                 "--run-dir", folder, *shared]
+    if unclocked:
+        evaluate.append("--unclocked")
     return train, evaluate
 
 
@@ -70,19 +88,22 @@ def final_status(states):
 
 def arm_command(arm):
     """Reuse a finished train for eval recovery. Never overwrite a partial training run."""
+    cfg = ARMS[arm]
+    epochs = cfg.get("epochs", 3)
     train, evaluate = commands(arm)
     folder = RUNS / arm
     training = folder / "training.json"
     if training.exists():
         meta = read(training)
-        expected = {k: v for k, v in ARMS[arm].items() if k not in ("gpu", "lr", "weights")}
-        expected.update(run_name=arm, learning_rate=ARMS[arm]["lr"], data_dir=str(CLEAN_BO),
-                        epochs=3, weights=list(map(float, ARMS[arm]["weights"].split(","))))
+        expected = {k: v for k, v in cfg.items() if k not in ("gpu", "lr", "weights", "epochs", "unclocked")}
+        expected.update(run_name=arm, learning_rate=cfg["lr"], data_dir=str(CLEAN_BO),
+                        epochs=epochs, unclocked=cfg.get("unclocked", False),
+                        weights=list(map(float, cfg["weights"].split(","))))
         if not meta.get("finished") or any(meta.get(k) != v for k, v in expected.items()):
             raise ValueError(f"unfinished or incompatible training in {folder}")
         if (folder / "summary.json").exists():
             return None
-        for epoch in (1, 2, 3):
+        for epoch in range(1, epochs + 1):
             for name in ("adapter_config.json", "adapter_model.safetensors"):
                 if not (folder / "checkpoints" / f"epoch{epoch}" / name).stat().st_size:
                     raise ValueError(f"empty {name} at epoch {epoch}")
@@ -272,10 +293,10 @@ def parse_args(argv=None):
     parser.add_argument("--skip-data", action="store_true")
     parser.add_argument("--only-arms", nargs="+", help="space- or comma-separated arm names")
     args = parser.parse_args(argv)
-    names = [s.strip() for item in args.only_arms or ARMS for s in item.split(",")]
+    names = [s.strip() for item in (args.only_arms or DEFAULT_ARMS) for s in item.split(",")]
     names = [f"R6-{s}" if len(s) == 1 else s for s in names]
     if len(set(names)) != len(names) or not set(names) <= ARMS.keys():
-        parser.error("choose distinct arms from R6-A, R6-B, R6-C, R6-D")
+        parser.error("choose distinct arms from " + ", ".join(ARMS))
     args.only_arms = names
     return args
 

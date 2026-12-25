@@ -23,23 +23,34 @@ def symbolic_batch_with_nll(model, prompts, mode, progress=None, use_section_gua
 
     start = time.monotonic()
     tok = tokenizer()
-    if mode not in ("clock_only", "r5_guard_v1", "r5_guard_v2", "base_guard_v4", "base_guard_v5", "base_guard_v2"):
+    if mode not in ("clock_only", "r5_guard_v1", "r5_guard_v2", "base_guard_v4", "base_guard_v5", "base_guard_v2",
+                    "prompt_only", "prompt_guard_v5"):
         raise ValueError(mode)
     clocked = mode in ("clock_only", "r5_guard_v1", "r5_guard_v2")
-    prefixes = [prompt_ids(p, tok, clocked) for p in prompts]
+    duration_prompt = clocked or mode in ("prompt_only", "prompt_guard_v5")
+    prefixes = [prompt_ids(p, tok, duration_prompt) for p in prompts]
     # Keep the native 4096 draws separate from deterministic prefill. Allow
     # ABC_END at the first draw in T1, without the native minimum-length ban.
     unmasked = replace(dp.ABC, min_tokens=0)
-    sampling = unmasked if mode == "clock_only" else dp.ABC
+    sampling = unmasked if mode in ("clock_only", "prompt_only") else dp.ABC
     limit = sampling.max_tokens
     capacity = limit + (6144 if clocked else 256)
     n, _ = dp.admit(model, prefixes, capacity)
     if not 0 < n <= len(prompts):
         raise RuntimeError("invalid AR admission size")
     prompts, prefixes = prompts[:n], prefixes[:n]
-    guards = [BaseBarGuardV2(p["target_s"]) if mode == "base_guard_v2" else
-              R5ClockGuard(p["target_s"], mode, p["lyrics"], use_section_guard=use_section_guard)
-              for p in prompts]
+    guards = []
+    for p in prompts:
+        if mode == "base_guard_v2":
+            g = BaseBarGuardV2(p["target_s"])
+        elif mode == "prompt_guard_v5":
+            g = R5ClockGuard(p["target_s"], "base_guard_v5", p["lyrics"], use_section_guard=use_section_guard)
+        elif mode == "prompt_only":
+            g = R5ClockGuard(p["target_s"], "clock_only", p["lyrics"], use_section_guard=use_section_guard)
+            g.clocked = False
+        else:
+            g = R5ClockGuard(p["target_s"], mode, p["lyrics"], use_section_guard=use_section_guard)
+        guards.append(g)
     random = [torch.Generator(device="cuda").manual_seed(p["seed"]) for p in prompts]
     sequences = [[] for _ in prompts]
     forced_tokens = [0]*n

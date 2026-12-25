@@ -1,12 +1,45 @@
 """Select an R6 checkpoint on clock-only prompts and evaluate guarded generation."""
 import argparse
+import re
 from pathlib import Path
 from statistics import fmean
 
 from r6_common import DATA, PROMPTS, Progress, bar_density, lyric_coverage, read, rows, save, save_text, utc
+from r6_decode import symbolic_batch_with_nll
 import r5_eval_run as ev
 
 REDIRECTS = ("intro_redirects", "interlude_redirects", "interlude_exits")
+
+
+def discover_epochs(out):
+    epochs = sorted(
+        (p.name for p in (out / "checkpoints").glob("epoch*") if p.is_dir()),
+        key=lambda e: int(e.removeprefix("epoch")),
+    )
+    if not epochs:
+        raise ValueError(f"no checkpoints found under {out / 'checkpoints'}")
+    return epochs
+
+
+def plans(model, prompts, mode, arm, path, progress):
+    result = []
+    while len(result) < len(prompts):
+        chunk = prompts[len(result):len(result)+12]
+        progress.update(operation=path.stem, batch_size=len(chunk), arm_completed=len(result))
+        generated = symbolic_batch_with_nll(
+            model, chunk, mode, progress, use_section_guard=True, track_nll=False)
+        if not 0 < len(generated) <= len(chunk):
+            raise RuntimeError("invalid symbolic batch size")
+        for p, row in zip(chunk, generated):
+            info = ev.fields(dict(p, group=ev.cohort(p["id"])))
+            metrics = ev.audit(p, row)
+            metrics["max_consec_sung_rest"] = (ev.vocal_quality(row["stripped_abc"])["max_consec_sung_rest"]
+                                               if row["abc_valid"] else None)
+            result.append({**info, **row, **metrics, "arm": arm})
+        save(path, result)
+        progress.update(progress.n+len(generated), arm_completed=len(result),
+                        abc_valid=sum(r["abc_valid"] for r in result))
+    return result
 
 
 def epoch_rank(score, probe):
@@ -34,43 +67,55 @@ def training_info(out, best):
 
 def symbolic_eval(args, panel):
     out = args.run_dir
+    unclocked = args.unclocked or read(out / "training.json").get("unclocked", False)
+    t1_mode = "prompt_only" if unclocked else "clock_only"
+    t3_mode = "prompt_guard_v5" if unclocked else "r5_guard_v2"
+    epochs = discover_epochs(out)
     t1, t3 = args.arm_name + "-T1", args.arm_name + "-T3-v2"
     main = [p for p in panel if not p["is_pair"]]
     pairs = [p for p in panel if p["is_pair"]]
     if (len(main), len(pairs), len({p["id"] for p in panel})) != (24, 12, 36):
         raise ValueError("expected the frozen 24 main and 12 matched prompts")
-    progress = Progress("eval", len(ev.EPOCHS)*len(main) + len(panel), path=out / "progress.json")
-    progress.update(operation="prepare closing probe")
-    batches = ev.probe_batches(args.data_dir)
+    progress = Progress("eval", len(epochs)*len(main) + len(panel), path=out / "progress.json")
+    batches = None
+    if not unclocked:
+        progress.update(operation="prepare closing probe")
+        batches = ev.probe_batches(args.data_dir)
     probes, sweep, sampled = {}, {}, {}
-    for epoch in ev.EPOCHS:
+    for epoch in epochs:
         progress.update(operation="load " + epoch)
         model = ev.model_for(out, epoch)
-        progress.update(operation="closing probe " + epoch)
-        probes[epoch] = ev.probe(model, batches)
+        if unclocked:
+            probes[epoch] = {"n": 0, "mean_p_abc_end_given_0q": 0.0}
+        else:
+            progress.update(operation="closing probe " + epoch)
+            probes[epoch] = ev.probe(model, batches)
         save(out / "probe.json", probes)
-        sampled[epoch] = ev.plans(model, main, "clock_only", t1, out / f"sweep_{epoch}.json", progress)
+        sampled[epoch] = plans(model, main, t1_mode, t1, out / f"sweep_{epoch}.json", progress)
         sweep[epoch] = ev.symbolic_metrics(sampled[epoch])
         save(out / "sweep.json", sweep)
-        if epoch != ev.EPOCHS[-1]:
+        if epoch != epochs[-1]:
             del model
     del batches
-    best = max(ev.EPOCHS, key=lambda e: epoch_rank(sweep[e], probes[e]))
+    best = max(epochs, key=lambda e: epoch_rank(sweep[e], probes[e]))
     progress.update(operation="load best", best_epoch=best)
-    if best != ev.EPOCHS[-1]:
+    if best != epochs[-1]:
         del model
         model = ev.model_for(out, best)
     # Reuse the selected 24 exact draws. The 12 T1 entries represent six slope pairs.
-    extra = ev.plans(model, pairs, "clock_only", t1, out / f"{t1}_pairs.json", progress)
+    extra = plans(model, pairs, t1_mode, t1, out / f"{t1}_pairs.json", progress)
     by_id = {r["id"]: r for r in sampled[best] + extra}
     clock = [by_id[p["id"]] for p in panel]
     save(out / f"{t1}.json", clock)
     matched = ev.response(clock)
     path = out / f"{t3}.json"
-    generated = ev.plans(model, main, "r5_guard_v2", t3, path, progress)
+    generated = plans(model, main, t3_mode, t3, path, progress)
     del model
     ev.release_cuda()
     for r in generated:
+        if r["abc_valid"] and re.search(r"% \[(?:left=|budget:)", r["stripped_abc"]):
+            r["abc_valid"] = False
+            r["error"] = "unstripped ABC clock"
         bars, sung, density = bar_density(r["stripped_abc"]) if r["abc_valid"] else (0, 0, 0.)
         r.update(vocal_total_bars=bars, vocal_sung_bars=sung, vocal_sung_pct=density)
     save(path, generated)
@@ -79,7 +124,7 @@ def symbolic_eval(args, panel):
     metrics["vocal_sung_pct"] = fmean(r["vocal_sung_pct"] for r in good) if good else None
     metrics.update({k: sum(r[k] for r in generated) for k in REDIRECTS})
     progress.update(operation="symbolic complete")
-    tables = dict(best_epoch=best, sweep=sweep, probe=probes, arm=t3, mode="r5_guard_v2",
+    tables = dict(best_epoch=best, sweep=sweep, probe=probes, arm=t3, mode=t3_mode, unclocked=unclocked,
                   symbolic={t1: dict(sweep[best], pair_slope=matched["mean_slope"]), t3: metrics},
                   pairs={t1: matched}, t1_slope=matched["mean_slope"], **training_info(out, best))
     return tables, generated
@@ -174,6 +219,7 @@ def parse_args(argv=None):
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--arm-name", required=True)
     parser.add_argument("--data-dir", type=Path, default=DATA / "clean_bo6")
+    parser.add_argument("--unclocked", action="store_true")
     args = parser.parse_args(argv)
     if Path(args.arm_name).name != args.arm_name or args.arm_name in ("", ".", ".."):
         parser.error("expected a single arm name")

@@ -12,7 +12,7 @@ from types import MethodType, SimpleNamespace
 import numpy as np
 
 from r6_common import CLEAN_MIX_SRC, DATA, RUNS, SEED, Progress, append, read, rows, save, utc
-from r4_protocol import annotate_r4_for_training, prompt_ids, tokenizer
+from r4_protocol import annotate_r4_for_training, piece, prompt_ids, tokenizer
 from r5_train_lora import windows
 
 DEFAULT_WEIGHTS = "0.0,1.5,4.0,8.0"
@@ -33,15 +33,53 @@ def weight_map(original, types, weights, replay=False, replay_ce_weight=0.0):
             for w, k in zip(original, types)]
 
 
-def annotate_r6(row, weights, replay_ce_weight=0., replay=None):
+def annotate_r6(row, weights, replay_ce_weight=0., replay=None, unclocked=False):
     import duration_planner as dp
 
     replay = row["replay"] if replay is None else replay
     tok = tokenizer()
-    ids, first, original, types, kl = annotate_r4_for_training(
-        prompt_ids(row, tok, not replay), row["stripped_abc"], row["target_s"],
-        tok=tok, vanilla=replay, verify=False)
-    assert first > 1 and ids[first-1] == dp.ABC_START and ids[-1] == dp.ABC_END
+    if not replay and unclocked:
+        ids, first, original, types, kl = annotate_r4_for_training(
+            prompt_ids(row, tok, True), row["stripped_abc"], row["target_s"],
+            tok=tok, vanilla=True, verify=False)
+        assert first > 1 and ids[first-1] == dp.ABC_START and ids[-1] == dp.ABC_END
+        at_line_start = True
+        in_section = 0
+        for p in range(first, len(ids) - 1):
+            text = piece(tok, ids[p])
+            if at_line_start and text.startswith("%"):
+                peek = tok.decode(ids[p:min(p + 16, len(ids) - 1)])
+                line = peek.split("\n", 1)[0]
+                in_section = 2 if "outro" in line.lower() else 1
+            if in_section:
+                types[p] = in_section
+                kl[p] = 0
+            if "\n" in text:
+                at_line_start = text.endswith("\n")
+                in_section = 0
+            else:
+                at_line_start = False
+        types[-1] = 3
+        kl[-1] = 0
+    else:
+        ids, first, original, types, kl = annotate_r4_for_training(
+            prompt_ids(row, tok, not replay), row["stripped_abc"], row["target_s"],
+            tok=tok, vanilla=replay, verify=False)
+        assert first > 1 and ids[first-1] == dp.ABC_START and ids[-1] == dp.ABC_END
+        if not replay:
+            # Tag tokens immediately after forced clocks or section headers as structural (no OOD Base KL).
+            after_clock = 0
+            for p in range(first, len(ids)):
+                if original[p] == 0.:
+                    after_clock = 2
+                elif types[p] > 0:
+                    kl[p] = 0
+                    if types[p] in (1, 2):
+                        after_clock = max(after_clock, 1)
+                elif after_clock > 0:
+                    types[p] = 1
+                    kl[p] = 0
+                    after_clock -= 1
     # R4 derives KL from its original weights, before CE can zero out type 0.
     w = weight_map(original, types, weights, replay, replay_ce_weight)
     return (np.asarray(ids, dtype=np.int64), np.asarray(w, dtype=np.float32),
@@ -254,12 +292,15 @@ def validate(net, model, held, progress, args):
             metrics["val_kl_music_" + kind] = kl / n_kl
             if kind == "duration_weighted":
                 counts = np.sum([b.counts for b in packs], axis=0).tolist()
-                if min(counts) <= 0:
-                    raise ValueError("missing validation token class")
-                metrics.update(val_loss_mid_section=mid/counts[1], val_loss_close_section=close/counts[2],
-                               val_loss_closing_decision=end/counts[3], val_kl_music=kl/n_kl,
-                               val_objective=ce/weight + args.beta*kl/n_kl)
-    if not all(map(math.isfinite, metrics.values())):
+                if counts[0] <= 0 or counts[3] <= 0:
+                    raise ValueError("missing required validation token class")
+                metrics.update(
+                    val_loss_mid_section=mid/counts[1] if counts[1] else None,
+                    val_loss_close_section=close/counts[2] if counts[2] else None,
+                    val_loss_closing_decision=end/counts[3],
+                    val_kl_music=kl/n_kl,
+                    val_objective=ce/weight + args.beta*kl/n_kl)
+    if not all(v is None or math.isfinite(v) for v in metrics.values()):
         raise FloatingPointError("non-finite validation metric")
     return metrics
 
@@ -319,12 +360,12 @@ def train(args):
     weights = parse_weights(args.weights)
     with (out / "train_trace.jsonl").open("x") as log, SummaryWriter(str(out / "tensorboard")) as writer:
         progress = Progress("train", 0, "optimizer_steps", path=out / "progress.json")
-        songs = [annotate_r6(r, weights, args.replay_ce_weight)
+        songs = [annotate_r6(r, weights, args.replay_ce_weight, unclocked=args.unclocked)
                  for r in rows(args.data_dir / "train.jsonl")]
         val = list(rows(args.data_dir / "val.jsonl"))
         assert len(songs) == data["train"] and len(val) == data["val"]
         # Vanilla validation is ordinary unweighted CE, independent of replay training strength.
-        held = {kind: batches([annotate_r6(r, weights, 1., vanilla) for r in val], 0, args)
+        held = {kind: batches([annotate_r6(r, weights, 1., vanilla, unclocked=args.unclocked) for r in val], 0, args)
                 for kind, vanilla in (("duration_weighted", False), ("vanilla", True))}
         groups = windows(batches(songs, 1, args), args.target_steps_per_epoch)
         per_epoch = len(groups)
@@ -341,6 +382,7 @@ def train(args):
                        beta=args.beta, chunk=args.chunk, weights=weights, seed=args.seed,
                        replay_ce_weight=args.replay_ce_weight, run_name=args.run_name,
                        data_dir=str(args.data_dir), ckpt_layers=checkpoint_layers,
+                       unclocked=args.unclocked,
                        total_vram_gib=torch.cuda.get_device_properties(0).total_memory / 2**30,
                        **audit)
         save(out / "training.json", summary)
@@ -392,11 +434,12 @@ def parity_check(args):
     """Compare split and native whole-backbone passes on one real validation pack."""
     import torch
     import plan_model as pm
+    from r4_train_lora import train_forward
 
     pm.PACK = args.pack
     songs, length = [], 0
     for row in rows(CLEAN_MIX_SRC / "val.jsonl"):
-        song = annotate_r6(row, parse_weights(args.weights), replay=False)
+        song = annotate_r6(row, parse_weights(args.weights), replay=False, unclocked=args.unclocked)
         if length + len(song[0]) > args.pack:
             break
         songs.append(song)
@@ -413,6 +456,7 @@ def parity_check(args):
         for name, p in model.named_parameters():
             if p.requires_grad and ".lora_B." in name:
                 p.normal_(std=.001)
+    torch.cuda.reset_peak_memory_stats()
 
     def run(split):
         net.zero_grad(set_to_none=True)
@@ -432,7 +476,17 @@ def parity_check(args):
     diff = torch.stack([(p.grad.float() - g.float()).abs().max()
                         for p, g in zip(params, grads)]).max().item()
     receipt = dict(loss_diff=abs(split_loss - full_loss), max_grad_diff=diff, split_loss=split_loss,
-                   full_loss=full_loss, tokens=b.n, tensors=len(params), beta=args.beta, **audit)
+                   full_loss=full_loss, tokens=b.n, tensors=len(params), beta=args.beta,
+                   unclocked=args.unclocked, peak_vram_gib=torch.cuda.max_memory_allocated()/2**30, **audit)
+    if args.start_layer < 12:
+        train_forward(model, None, 12)
+        ckpt_loss = run(True)
+        ckpt_diff = torch.stack([(p.grad.float() - g.float()).abs().max()
+                                 for p, g in zip(params, grads)]).max().item()
+        receipt["ckpt_loss_diff"] = abs(ckpt_loss - full_loss)
+        receipt["ckpt_max_grad_diff"] = ckpt_diff
+        receipt["peak_vram_gib"] = torch.cuda.max_memory_allocated()/2**30
+        assert receipt["ckpt_loss_diff"] < 1e-3 and ckpt_diff < 1e-3, receipt
     assert receipt["loss_diff"] < 1e-3 and diff < 1e-3, receipt
     print(json.dumps(dict(status="ok", **receipt), allow_nan=False), flush=True)
 
@@ -457,14 +511,12 @@ def parse_args(argv=None):
     parser.add_argument("--target-steps-per-epoch", type=int, default=0)
     parser.add_argument("--seed", type=int, default=SEED)
     parser.add_argument("--save-every-epoch", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--unclocked", action="store_true")
     parser.add_argument("--parity-check", action="store_true")
     args = parser.parse_args(argv)
-    if args.parity_check:
-        args.start_layer, args.target_scope, args.rank, args.alpha = 16, "attn", 8, 16
-        args.weights, args.beta = DEFAULT_WEIGHTS, .25
-    elif not args.run_name or Path(args.run_name).name != args.run_name or args.run_name in (".", ".."):
-        parser.error("training requires a single run name")
-    else:
+    if not args.parity_check:
+        if not args.run_name or Path(args.run_name).name != args.run_name or args.run_name in (".", ".."):
+            parser.error("training requires a single run name")
         args.out_dir = args.out_dir or RUNS / args.run_name
     if args.replay_ce_weight is None:
         args.replay_ce_weight = 0. if args.beta > 0 else .25
