@@ -100,12 +100,13 @@ class R5ClockGuard(R4ClockGuard):
         if bars <= 0:
             return ""
         self.section_bars += bars
-        # Rule 1: Cap intro to 4 bars for 55 < target_s <= 90s when lyrics have no [Intro].
+        # Rule 1: Cap intro (2 bars for <=55s, 4 bars for 55-90s) when lyrics have no [Intro].
+        intro_cap = 2 if self.target_s <= 55 else (4 if self.target_s <= 90 else None)
         if (
-            self.current_section == "intro"
+            intro_cap is not None
+            and self.current_section == "intro"
             and "intro" not in self.lyric_headers
-            and 55 < self.target_s <= 90
-            and self.section_bars >= 4
+            and self.section_bars >= intro_cap
             and self.R > self.W_close
         ):
             self.intro_redirects += 1
@@ -147,10 +148,7 @@ class R5ClockGuard(R4ClockGuard):
         if self.voice and self.partial == "":
             return r5_vocab()["meter"]
         if self.partial.startswith("%") and not self.partial[1:].strip():
-            ids = section_bans(self.forbidden, self.R > self.W_close)
-            if self.anti_pad and "intro" not in self.lyric_headers and self.target_s <= 55:
-                return tuple(sorted(set(ids) | set(r5_vocab()["intro"])))
-            return ids
+            return section_bans(self.forbidden, self.R > self.W_close)
         return ()
 
     def sampled_end(self, step, limit):

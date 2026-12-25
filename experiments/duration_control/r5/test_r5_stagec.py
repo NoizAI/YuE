@@ -110,15 +110,24 @@ class GuardTests(unittest.TestCase):
         self.assertTrue(g.clocked)
 
     def test_guard_v2_intro_cap_and_interlude_redirect(self):
-        # 1. target_s=45 bans intro when lyrics have no [Intro]
-        g45 = guard.R5ClockGuard(45, "r5_guard_v2", "[Chorus]\nHello")
-        g45.feed(HEADER)
-        g45.feed("%")
-        with patch.object(guard, "section_bans", return_value=(77,)):
-            bans = g45.bans()
-        self.assertIn(77, bans)
-        for i in self.intro:
-            self.assertIn(i, bans)
+        # 1. target_s=45 allows intro (not banned) and caps it at 2 bars when lyrics have no [Intro]
+        for mode, expect_prefix in (("r5_guard_v2", "% [left="), ("base_guard_v5", "% chorus\n")):
+            g45 = guard.R5ClockGuard(45, mode, "[Chorus]\nHello")
+            g45.feed(HEADER)
+            g45.feed("%")
+            with patch.object(guard, "section_bans", return_value=(77,)):
+                bans = g45.bans()
+            self.assertEqual(bans, (77,))
+            for i in self.intro:
+                self.assertNotIn(i, bans)
+            g45.feed(" intro\n")
+            self.assertEqual(g45.feed('V: Vocal\n"C"z16|\nV: Ins\nZ1|\n'), "")
+            self.assertEqual(g45.intro_redirects, 0)
+            out45 = g45.feed('V: Vocal\n"C"z16|\nV: Ins\nZ1|\n')
+            self.assertTrue(out45.startswith(expect_prefix), (mode, out45))
+            self.assertIn("chorus", out45)
+            self.assertEqual(g45.intro_redirects, 1)
+            self.assertEqual(g45.current_section, "chorus")
 
         # 2. target_s=75 redirects intro after 4 bars to first sung section
         for mode, expect_prefix in (("r5_guard_v2", "% [left="), ("base_guard_v5", "% chorus\n")):
