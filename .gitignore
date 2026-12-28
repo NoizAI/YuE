@@ -21,3 +21,4 @@ runs/
 *.whl
 *.partial
 .DS_Store
+!experiments/duration_control/checkpoints/r10c_top16_attn_ep1/adapter_model.safetensors

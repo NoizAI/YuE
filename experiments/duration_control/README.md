@@ -69,3 +69,13 @@ the native sampled-token budget plus context for injected tokens. Both
 audio arms receive the same vanilla style with the target in seconds. The
 unadapted pipeline renders the stripped score at 48 kHz stereo. Semantic
 duration uses 25 frames/s. Audio duration uses the actual decoded frames.
+
+## R10 Production Release (Guard-v8 + Bundled R10-C LoRA)
+
+Production-ready inference supporting both **zero-training `Guard-v8` (`base_guard_v8`, `N=1` or `Bo4`)** and **`R10-C` Top-16 Attention LoRA + `Guard-v8` (`lora_guard_v8`, `N=1`)** with Stage-2 T4 bounding:
+
+- **Module**: [`src/yue2/duration_control.py`](../../src/yue2/duration_control.py) (self-contained, zero `peft` runtime dependency, zero edits to existing `src/yue2/*.py`)
+- **CLI**: [`experiments/duration_control/run_duration_control.py`](run_duration_control.py)
+- **Bundled checkpoint**: [`experiments/duration_control/checkpoints/r10c_top16_attn_ep1/`](checkpoints/r10c_top16_attn_ep1/) (`3.6 MB`, SHA256 `d00651693bd86784260a444665f501dc24ef4113d134ed9c7bb0445e7287599b`, sanitized `base_model_name_or_path = "m-a-p/YuE2-3B"`)
+- **Documentation & benchmarks**: [`docs/duration-control.md`](../../docs/duration-control.md)
+- **Tests**: [`tests/test_duration_control.py`](../../tests/test_duration_control.py) (pure-Python, no GPU required)
