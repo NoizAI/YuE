@@ -328,7 +328,8 @@ def run_shard(shard_id: int, num_shards: int = 4, batch_size: int = 12):
                     )
                     rejects[last_reason] += 1
                 done_ids.add(j["job_id"])
-                append(out_path, rec)
+                with out_path.open("a", encoding="utf-8") as handle:
+                    append(handle, rec)
             elapsed = time.monotonic() - t0
             done_jobs = len(done_ids)
             rem_jobs = len(catalog) - done_jobs
