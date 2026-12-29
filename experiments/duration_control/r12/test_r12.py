@@ -11,9 +11,11 @@ if str(HERE) not in sys.path:
 import r12_common  # noqa: E402,F401
 from r12_common import (  # noqa: E402
     R12_ANY_CUE_RE,
+    aesthetic_bo_score_r12,
     clean_hallucinations_anti_loop,
     format_closing_cue_r12,
     strip_r12_text_only,
+    vocal_motif_loops,
 )
 from r12_guard import GuardV12, GuardV12Flex  # noqa: E402
 from r12_pipeline import rank_r12_winners  # noqa: E402
@@ -176,3 +178,47 @@ def test_rank_r12_winners():
     }
     top2 = rank_r12_winners(summaries, top_k=2)
     assert top2 == [("R12-B", "epoch3"), ("R12-A", "epoch4")], f"unexpected top2: {top2}"
+
+
+def test_vocal_motif_loops_and_149073_45_regression():
+    # Reproduces 149073-45 R11-E chord-transposed robotic melody loop (nsr=1.617)
+    looped_abc = (
+        "X:1\nT:\nM:4/4\nL:1/16\nQ:1/4=128\nV: Vocal\nV: Ins\nK:C\n"
+        "% chorus\n"
+        "V: Vocal\n"
+        '"C"c4d4e4g4|"C"a4g4e4d4|"Am"c4d4e4g4|"Am"a4g4e4d4|\n'
+        "V: Ins\nZ4|\n"
+        "V: Vocal\n"
+        '"F"c4d4e4g4|"F"a4g4e4d2c2|"G"d16|"G"z8c2d2e2g2|\n'
+        "V: Ins\nZ4|\n"
+        "% outro\nV: Vocal\nZ2|\nV: Ins\nZ2|\n"
+    )
+    clean_abc = (
+        "X:1\nT:\nM:4/4\nL:1/16\nQ:1/4=129\nV: Vocal\nV: Ins\nK:C\n"
+        "% chorus\n"
+        "V: Vocal\n"
+        'z8e4g4|"C"c\'2g2g2e2e2d2d2c2|"C"d2e4z6e2g2|"Am7"a3a3a2a4z4|\n'
+        "V: Ins\nZ4|\n"
+        "% outro\nV: Vocal\nZ2|\nV: Ins\nZ2|\n"
+    )
+    m1_l, m2_l = vocal_motif_loops(looped_abc)
+    m1_c, m2_c = vocal_motif_loops(clean_abc)
+    assert m2_l >= 2, f"expected chord-stripped 2-bar loop >=2, got {(m1_l, m2_l)}"
+    assert m1_c < 3 and m2_c < 2, f"unexpected loop on clean melody: {(m1_c, m2_c)}"
+
+    prompt = {"target_s": 45.0, "style": "Mandarin, Pop, 63 BPM, 4/4", "lyrics": "[Chorus]\n我还爱你\n"}
+    row_loop = {
+        "abc_valid": True, "truncated": False, "T_abc": 45.0, "stripped_abc": looped_abc,
+        "end_reason": "sampled_abc_end", "outro_source": "injected",
+        "note_syl_ratio": 1.617, "motif_repetition": 0.125, "vocal_sung_pct": 0.7,
+        "max_consec_sung_rest": 1, "mean_base_nll": 0.3,
+        "vocal_motif_1bar_max": m1_l, "vocal_motif_2bar_max": m2_l,
+    }
+    row_clean = {
+        **row_loop, "stripped_abc": clean_abc, "note_syl_ratio": 0.979,
+        "vocal_motif_1bar_max": m1_c, "vocal_motif_2bar_max": m2_c,
+    }
+    s_loop = aesthetic_bo_score_r12(prompt, row_loop, flex=True)
+    s_clean = aesthetic_bo_score_r12(prompt, row_clean, flex=True)
+    assert s_loop - s_clean >= 15.0, f"expected strong penalty for surplus-note loop: loop={s_loop}, clean={s_clean}"
+

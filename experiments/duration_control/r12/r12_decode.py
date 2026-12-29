@@ -7,12 +7,14 @@ import time
 import r12_common  # noqa: F401
 from r12_common import (
     R12_ANY_CUE_RE,
+    aesthetic_bo_score_r12,
     aesthetic_bo_score_v11,
     interlude_count,
     last_bar_has_vocal,
     max_consec_repeat_blocks,
     outro_stats,
     strip_r12_text_only,
+    vocal_motif_loops,
 )
 from r12_guard import GuardV12, GuardV12Flex, VALID_R12_MODES
 import duration_planner as dp
@@ -203,6 +205,7 @@ def symbolic_batch_r12(
         row["mean_base_nll"] = sums[i] / counts[i] if (track_nll and counts[i]) else None
         abc = row.get("stripped_abc") or ""
         os_info = outro_stats(abc) if row["abc_valid"] else {"has_outro": False, "outro_bars": 0, "outro_vocal_bars": 0, "sec_after_outro": False}
+        m1, m2 = vocal_motif_loops(abc) if row["abc_valid"] else (0, 0)
         row.update(
             sec_after_outro=os_info["sec_after_outro"],
             outro_bars=os_info["outro_bars"],
@@ -210,8 +213,11 @@ def symbolic_batch_r12(
             last_bar_has_vocal=last_bar_has_vocal(abc) if row["abc_valid"] else False,
             interlude_count=interlude_count(abc) if row["abc_valid"] else 0,
             max_consec_repeat_blocks=max_consec_repeat_blocks(abc) if row["abc_valid"] else 0,
+            vocal_motif_1bar_max=m1,
+            vocal_motif_2bar_max=m2,
         )
         row["aesthetic_bo_score_v11"] = aesthetic_bo_score_v11(p, row)
         row["aesthetic_bo_score_flex"] = aesthetic_bo_score_flex(p, row)
+        row["aesthetic_bo_score_r12"] = aesthetic_bo_score_r12(p, row, flex=flex)
         result.append(row)
     return result

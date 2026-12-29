@@ -123,6 +123,74 @@ def clean_hallucinations_anti_loop(text: str) -> str:
     return re.sub(r"\s{2,}", " ", s).strip()
 
 
+_CHORD_QUOTES_R12 = re.compile(r'"[^"]*"')
+_PITCH_R12 = re.compile(r"[A-Ga-g]")
+
+
+def vocal_motif_loops(abc: str | None) -> tuple[int, int]:
+    """Chord-stripped consecutive vocal melody repeat runs: `(max_1bar_run, max_2bar_run)`.
+
+    Catches robotic melodies that transpose only chord names (e.g. `"C"c4d4e4g4|"Am"c4d4e4g4`).
+    """
+    vlines = re.findall(r"^V: Vocal\n(?:(?:M|K):[^\n]+\n)*([^\n]+)", abc or "", re.M)
+    mbars: list[str] = []
+    for line in vlines:
+        for raw in line.rstrip("|").split("|"):
+            bar = raw.strip()
+            if not bar or re.fullmatch(r"Z\d*", bar):
+                continue
+            stripped = _CHORD_QUOTES_R12.sub("", bar)
+            if not _PITCH_R12.search(stripped):
+                continue
+            norm = re.sub(r"\s+", "", stripped)
+            if norm:
+                mbars.append(norm)
+    if not mbars:
+        return 0, 0
+    max_1 = cur_1 = 1
+    for i in range(1, len(mbars)):
+        if mbars[i] == mbars[i - 1]:
+            cur_1 += 1
+            if cur_1 > max_1:
+                max_1 = cur_1
+        else:
+            cur_1 = 1
+    max_2 = 1 if len(mbars) >= 2 else 0
+    for offset in (0, 1):
+        pairs = [(mbars[j], mbars[j + 1]) for j in range(offset, len(mbars) - 1, 2)]
+        cur_2 = 1 if pairs else 0
+        for i in range(1, len(pairs)):
+            if pairs[i] == pairs[i - 1]:
+                cur_2 += 1
+                if cur_2 > max_2:
+                    max_2 = cur_2
+            else:
+                cur_2 = 1
+    return max_1, max_2
+
+
+def aesthetic_bo_score_r12(prompt: dict, row: dict, flex: bool = False) -> float:
+    """R12 selector tightening surplus vocal notes and chord-stripped melody loops."""
+    if flex:
+        from r11_flex_eval import aesthetic_bo_score_flex
+        base = float(aesthetic_bo_score_flex(prompt, row))
+    else:
+        base = float(aesthetic_bo_score_v11(prompt, row))
+    if base >= 1e6:
+        return base
+    ratio = row.get("note_syl_ratio")
+    ratio_v = float(ratio) if ratio is not None else 0.0
+    m1 = row.get("vocal_motif_1bar_max")
+    m2 = row.get("vocal_motif_2bar_max")
+    if m1 is None or m2 is None:
+        m1, m2 = vocal_motif_loops(row.get("stripped_abc") or "")
+    m1, m2 = int(m1), int(m2)
+    penalty = max(0.0, ratio_v - 1.35) * 20.0
+    if m1 >= 3 or m2 >= 3 or (m2 >= 2 and ratio_v > 1.25):
+        penalty += 14.0
+    return float(base + penalty)
+
+
 def transcribe_anti_loop(out: Path, panel: list[dict], renders: list[dict]) -> tuple[dict, dict]:
     """Run Whisper large-v3 with stricter anti-loop decoding alongside standard ev.transcribe()."""
     import r5_eval_run as ev

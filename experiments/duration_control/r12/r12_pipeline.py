@@ -20,17 +20,17 @@ STAGGER = 5
 INTERVAL = 15
 
 PHASE1_JOBS = [
-    ("R11-E-ep2-v9Fixed-CBo2-T4", R11_E_CKPTS / "epoch2", "v9_fixed", 0),
-    ("R11-E-ep5-v9Fixed-CBo2-T4", R11_E_CKPTS / "epoch5", "v9_fixed", 1),
-    ("R11-E-ep2-v9Flex-Bo4-T4", R11_E_CKPTS / "epoch2", "v9_flex_bo4", 2),
-    ("R11-E-ep5-v9Flex-Bo4-T4", R11_E_CKPTS / "epoch5", "v9_flex_bo4", 3),
+    ("R11-E-ep2-v9Fixed-N1-T4", ["r11e_eval", "--ckpt", str(R11_E_CKPTS / "epoch2"), "--eval-kind", "v9_fixed_n1"], 0),
+    ("R11-E-ep5-v9Fixed-N1-T4", ["r11e_eval", "--ckpt", str(R11_E_CKPTS / "epoch5"), "--eval-kind", "v9_fixed_n1"], 1),
+    ("R11-E-ep2-v9Flex-N1-T4",  ["r11e_eval", "--ckpt", str(R11_E_CKPTS / "epoch2"), "--eval-kind", "v9_flex_n1"],  2),
+    ("Base-Guard-v9Flex-N1-T4", ["base_flex_n1"], 3),
 ]
 
 R12_ARMS = {
     "R12-A": dict(gpu=0, start_layer=0,  target_scope="full", rank=16, alpha=32, lr=2.0e-4, beta=0.15, weights="1.0,3.0,5.0,6.0", epochs=5),
-    "R12-B": dict(gpu=1, start_layer=8,  target_scope="full", rank=8,  alpha=16, lr=2.0e-4, beta=0.15, weights="1.0,3.0,5.0,6.0", epochs=5),
-    "R12-C": dict(gpu=2, start_layer=12, target_scope="full", rank=8,  alpha=16, lr=2.5e-4, beta=0.15, weights="1.0,3.0,5.0,6.0", epochs=5),
-    "R12-D": dict(gpu=3, start_layer=0,  target_scope="full", rank=16, alpha=32, lr=1.8e-4, beta=0.30, weights="1.0,3.0,5.0,6.0", epochs=5),
+    "R12-B": dict(gpu=1, start_layer=0,  target_scope="attn", rank=16, alpha=32, lr=3.0e-4, beta=0.15, weights="1.0,3.0,5.0,6.0", epochs=5),
+    "R12-C": dict(gpu=2, start_layer=12, target_scope="attn", rank=16, alpha=32, lr=3.5e-4, beta=0.15, weights="1.0,3.0,5.0,6.0", epochs=5),
+    "R12-D": dict(gpu=3, start_layer=8,  target_scope="full", rank=8,  alpha=16, lr=2.0e-4, beta=0.30, weights="1.0,3.0,5.0,6.0", epochs=5),
 }
 
 
@@ -108,8 +108,13 @@ def run_preflight():
         ],
         [
             sys.executable, str(HERE / "r12_train_lora.py"), "--parity-check", "--clocked",
+            "--data-dir", str(CLEAN_V11), "--start-layer", "0", "--target-scope", "attn",
+            "--rank", "16", "--alpha", "32", "--beta", "0.15",
+        ],
+        [
+            sys.executable, str(HERE / "r12_train_lora.py"), "--parity-check", "--clocked",
             "--data-dir", str(CLEAN_V11), "--start-layer", "8", "--target-scope", "full",
-            "--rank", "8", "--alpha", "16", "--beta", "0.15",
+            "--rank", "8", "--alpha", "16", "--beta", "0.30",
         ],
     ]
     receipts = []
@@ -126,15 +131,15 @@ def run_phase1(box):
     started = time.monotonic()
     children = {}
     states = {}
-    for name, ckpt, kind, gpu in PHASE1_JOBS:
+    for name, extra_args, gpu in PHASE1_JOBS:
         out_dir = RUNS / name
         if (out_dir / "summary.json").exists():
             res = read(out_dir / "summary.json")
             states[name] = dict(gpu=gpu, status=res["status"], flacs=res["flacs"], t1_valid=res.get("t1_valid"), t1_MAE_s=res.get("t1_MAE_s"), t1_slope=res.get("t1_slope"), product=res.get("product"), reused=True)
             continue
         cmd = [
-            sys.executable, str(HERE / "r12_eval.py"), "r11e_eval",
-            "--ckpt", str(ckpt), "--arm-name", name, "--eval-kind", kind, "--out-dir", str(out_dir),
+            sys.executable, str(HERE / "r12_eval.py"), *extra_args,
+            "--arm-name", name, "--out-dir", str(out_dir),
         ]
         children[name] = launch(name, cmd, worker_env(gpu))
         states[name] = dict(gpu=gpu, status="running", pid=children[name].pid, started=utc())
@@ -257,22 +262,35 @@ def run_phase2(box):
 def run_phase3(phase2_summaries: dict[str, dict], box):
     started = time.monotonic()
     winners = rank_r12_winners(phase2_summaries, top_k=2)
+    jobs = []
+    if len(winners) >= 1:
+        w1_arm, w1_ep = winners[0]
+        w1_ckpt = RUNS / w1_arm / "checkpoints" / w1_ep
+        jobs.append((f"{w1_arm}-v12Flex-N1-T4", ["r12_flex", "--ckpt", str(w1_ckpt), "--n-draws", "1"], 0, w1_arm, w1_ep))
+    if len(winners) >= 2:
+        w2_arm, w2_ep = winners[1]
+        w2_ckpt = RUNS / w2_arm / "checkpoints" / w2_ep
+        jobs.append((f"{w2_arm}-v12Flex-N1-T4", ["r12_flex", "--ckpt", str(w2_ckpt), "--n-draws", "1"], 1, w2_arm, w2_ep))
+    if len(winners) >= 1:
+        w1_arm, w1_ep = winners[0]
+        w1_ckpt = RUNS / w1_arm / "checkpoints" / w1_ep
+        jobs.append((f"{w1_arm}-v12Flex-Bo4-T4", ["r12_flex", "--ckpt", str(w1_ckpt), "--n-draws", "4"], 2, w1_arm, w1_ep))
+    jobs.append(("R11-E-ep2-v9Flex-Bo4-T4", ["r11e_eval", "--ckpt", str(R11_E_CKPTS / "epoch2"), "--eval-kind", "v9_flex_bo4"], 3, "R11-E", "epoch2"))
+
     children = {}
     states = {}
-    for gpu, (arm, best_epoch) in enumerate(winners):
-        name = f"{arm}-v12Flex-Bo4-T4"
-        ckpt = RUNS / arm / "checkpoints" / best_epoch
+    for name, extra_args, gpu, parent_arm, parent_ep in jobs:
         out_dir = RUNS / name
         if (out_dir / "summary.json").exists():
             res = read(out_dir / "summary.json")
             states[name] = dict(gpu=gpu, status=res["status"], flacs=res["flacs"], product=res.get("product"), product_flex=res.get("product_flex"), reused=True)
             continue
         cmd = [
-            sys.executable, str(HERE / "r12_eval.py"), "r12_flex_bo4",
-            "--ckpt", str(ckpt), "--arm-name", name, "--out-dir", str(out_dir),
+            sys.executable, str(HERE / "r12_eval.py"), *extra_args,
+            "--arm-name", name, "--out-dir", str(out_dir),
         ]
         children[name] = launch(name, cmd, worker_env(gpu))
-        states[name] = dict(gpu=gpu, status="running", pid=children[name].pid, started=utc(), parent_arm=arm, parent_epoch=best_epoch)
+        states[name] = dict(gpu=gpu, status="running", pid=children[name].pid, started=utc(), parent_arm=parent_arm, parent_epoch=parent_ep)
         time.sleep(STAGGER)
     try:
         while children:
