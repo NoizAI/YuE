@@ -81,13 +81,14 @@ class GuardV9:
         self.target_s = float(target_s)
         self.clocked = mode in ("r11_clock_only", "r11_guard_v9")
         self.duration_control = mode in ("base_guard_v9", "prompt_guard_v9", "r11_guard_v9")
-        self.guarded = mode != "r11_clock_only"
+        self.guarded = True
         self.max_forced_tokens = int(max_forced_tokens)
 
         headers = section_names(lyrics or "")
         self.lyric_headers = set(headers)
+        keep_chorus = {"chorus"} if (headers & SUNG) == {"verse"} else set()
         self.forbidden = (
-            tuple(sorted(SUNG - headers))
+            tuple(sorted((SUNG - headers) - keep_chorus))
             if (use_section_guard and headers and self.duration_control)
             else ()
         )
@@ -150,6 +151,7 @@ class GuardV9:
         self._in_tail = False
         self._closing_cue_sent = False
         self._last_closing_q: int | None = None
+        self._after_closing_cue = False
 
     @property
     def seen_outro(self) -> bool:
@@ -298,7 +300,8 @@ class GuardV9:
                 self.Q_total = max(8, round(Fraction(str(self.target_s)) * self.tempo / 60))
                 self.W_close = min(32.0, float(self.Q_total) / 4.0)
                 self.soft_margin_q = min(24, max(8, round(0.06 * float(self.Q_total))))
-                self.earliest_end_q = min(36, max(12, round(0.10 * float(self.Q_total))))
+                max_early_q = max(8, round(min(10.0, 0.06 * self.target_s) * self.tempo / 60.0))
+                self.earliest_end_q = min(max_early_q, min(36, max(12, round(0.10 * float(self.Q_total)))))
                 return True
             return False
         if line.startswith("%"):
@@ -400,6 +403,7 @@ class GuardV9:
             return ""
         self._last_closing_q = q_sec
         self._closing_cue_sent = True
+        self._after_closing_cue = True
         self.event = "closing"
         self.injections += 1
         return format_closing_cue(rs)
@@ -505,11 +509,11 @@ class GuardV9:
                     return self._commit_outro("injected")
                 if self.R <= close_trigger_q:
                     self.outro_delays += 1
-            # Repeat-block circuit breaker: stop looping when lyrics done & near target.
+            # Repeat-block circuit breaker: stop looping when lyrics done & near target,
+            # or runaway >=3 identical consecutive blocks inside extended window.
             if (
-                self.consec_repeat_blocks >= 2
-                and self.lyrics_mostly_done()
-                and self.R <= max(36, 2.5 * self.soft_margin_q)
+                (self.consec_repeat_blocks >= 2 and self.lyrics_mostly_done() and self.R <= max(36, 2.5 * self.soft_margin_q))
+                or (self.consec_repeat_blocks >= 3 and self.R <= max(48, 3.0 * self.soft_margin_q))
             ):
                 self.repeat_outro_triggers += 1
                 return self._commit_outro("injected")
@@ -570,6 +574,7 @@ class GuardV9:
         self.event = None
         if self.error or not piece:
             return ""
+        self._after_closing_cue = False
         # In clocked modes, inject `[left=XXs]` right after `%` at a fresh line boundary.
         if (
             self.clocked
@@ -642,6 +647,11 @@ class GuardV9:
                 self.key_change_bans += 1
             if self.duration_control and not self._in_tail:
                 ids.update(v["meter"])
+
+        # Prevent bare section name (e.g. " chorus") without "%" right after standalone "% [left=XXs]\n".
+        if self.clocked and self._after_closing_cue and self.voice is None and self.partial == "":
+            for k in ("verse", "chorus", "pre-chorus", "bridge", "intro", "interlude", "outro", "silence"):
+                ids.update(v[k])
 
         if self._in_tail or self.mode == "r11_clock_only":
             return tuple(sorted(ids))

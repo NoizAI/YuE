@@ -69,11 +69,11 @@ class TestR11(unittest.TestCase):
         g.feed("% verse\n")
         # 24 bars = 96q -> R=24q. Add 4 bars => 28 bars = 112q -> R=8q, lyrics incomplete -> MUST inject % outro\n!
         out = ""
-        for _ in range(7):
+        for i in range(7):
             g.feed("V: Vocal\n")
             g.feed("C4|Z3|\n")
             g.feed("V: Ins\n")
-            out = g.feed("C4|Z3|\n")
+            out = g.feed(f"{'CDEFGAB'[i]}4|Z3|\n")
         self.assertEqual(out, "% outro\n")
         self.assertTrue(g.seen_outro)
         # Immediately after outro injected, force_end MUST be False (guaranteed EOS draw first!)
@@ -154,6 +154,60 @@ class TestR11(unittest.TestCase):
         faded = apply_cosine_fadeout(wav, 48000, 1.5)
         self.assertAlmostEqual(float(faded[0, 0]), 1.0, places=4)
         self.assertAlmostEqual(float(faded[-1, 0]), 0.0, places=4)
+
+    def test_closing_cue_bans_bare_section_in_clock_only_and_guard(self):
+        with patch.object(rg, "r11_vocab", return_value=FAKE_VOCAB), patch.object(rg, "section_bans", return_value=(16,)):
+            for mode in ("r11_clock_only", "r11_guard_v9"):
+                g = rg.GuardV9(30, mode, "[Verse]\nhello\n[Chorus]\nworld", style="English, Pop, 120 BPM, 4/4")
+                self.assertTrue(g.guarded)
+                _feed_hdr(g, bpm=120, meter="4/4" if mode == "r11_clock_only" else None)
+                g.feed("% verse\n")
+                for _ in range(4):
+                    g.feed("V: Vocal\n")
+                    g.feed("C4|D4|E4|F4|\n")
+                    g.feed("V: Ins\n")
+                    out = g.feed("C4|D4|E4|F4|\n")
+                if mode == "r11_clock_only":
+                    self.assertEqual(out, "% [left=0s]\n")
+                    self.assertTrue(g._after_closing_cue)
+                    bans = set(g.bans())
+                    self.assertTrue({10, 11, 12, 13, 16, 17, 18, 19}.issubset(bans))
+                    g.feed("%")
+                    self.assertFalse(g._after_closing_cue)
+                else:
+                    # Directly verify _after_closing_cue triggers bare-section bans in guarded mode too.
+                    g._after_closing_cue = True
+                    g.voice = None
+                    g.partial = ""
+                    bans = set(g.bans())
+                    self.assertTrue({10, 11, 12, 13, 16, 17, 18, 19}.issubset(bans))
+
+    def test_verse_only_allows_chorus_and_early_end_capped(self):
+        g = rg.GuardV9(105, "base_guard_v9", "[Verse]\nline 1\n[Verse]\nline 2", style="Mandarin, Pop, 120 BPM, 4/4")
+        self.assertNotIn("chorus", g.forbidden)
+        self.assertIn("bridge", g.forbidden)
+        self.assertIn("pre-chorus", g.forbidden)
+
+        g_slow = rg.GuardV9(210, "base_guard_v9", "[Verse]\nhi\n[Chorus]\nbye", style="Mandarin, Pop, 126 BPM, 4/4")
+        _feed_hdr(g_slow, bpm=126, meter=None)
+        # min(10.0, 0.06*210)=10.0s -> 10.0 * 126 / 60 = 21q (capped well below 36q!)
+        self.assertLessEqual(g_slow.earliest_end_q, 21)
+
+    def test_runaway_repeat_blocks_ge3_breaker(self):
+        lyrics = "[Verse]\n" + "一二三四五六七八九十\n" * 6
+        g = rg.GuardV9(270, "base_guard_v9", lyrics, style="Mandarin, Pop, 120 BPM, 4/4")
+        _feed_hdr(g, bpm=120, meter=None)
+        g.feed("% verse\n")
+        g.elapsed_q = 450  # R=90q > 2.5*24=60q, <= 3*24=72q after 3 blocks (48q -> R=42q)
+        out = ""
+        for _ in range(3):
+            g.feed("V: Vocal\n")
+            g.feed("C4|D4|E4|F4|\n")
+            g.feed("V: Ins\n")
+            out = g.feed("G4|G4|G4|G4|\n")
+        self.assertEqual(g.consec_repeat_blocks, 3)
+        self.assertEqual(out, "% outro\n")
+        self.assertEqual(g.repeat_outro_triggers, 1)
 
 
 if __name__ == "__main__":

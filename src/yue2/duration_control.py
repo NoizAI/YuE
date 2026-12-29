@@ -690,6 +690,10 @@ def needs_bo2_retry(row: dict) -> bool:
         return True
     if int(row.get("interlude_count") or 0) >= 3 or int(row.get("max_consec_repeat_blocks") or 0) >= 2:
         return True
+    if int(row.get("max_consec_sung_rest") or 0) > 4:
+        return True
+    if row.get("note_syl_ratio") is not None and float(row["note_syl_ratio"]) < 0.80:
+        return True
     return False
 
 
@@ -925,8 +929,9 @@ class GuardV9:
             for s in _LYR_HDR_RE.findall(lyrics or "")
         }
         self.lyric_headers = headers
+        keep_chorus = {"chorus"} if (headers & SUNG_SECTIONS) == {"verse"} else set()
         self.forbidden = (
-            tuple(sorted(SUNG_SECTIONS - headers))
+            tuple(sorted((SUNG_SECTIONS - headers) - keep_chorus))
             if (use_section_guard and headers and self.duration_control)
             else ()
         )
@@ -1129,7 +1134,8 @@ class GuardV9:
                 self.Q_total = max(8, round(Fraction(str(self.target_s)) * self.tempo / 60))
                 self.W_close = min(32.0, float(self.Q_total) / 4.0)
                 self.soft_margin_q = min(24, max(8, round(0.06 * float(self.Q_total))))
-                self.earliest_end_q = min(36, max(12, round(0.10 * float(self.Q_total))))
+                max_early_q = max(8, round(min(10.0, 0.06 * self.target_s) * self.tempo / 60.0))
+                self.earliest_end_q = min(max_early_q, min(36, max(12, round(0.10 * float(self.Q_total)))))
                 return True
             return False
         if line.startswith("%"):
@@ -1307,9 +1313,8 @@ class GuardV9:
                 if self.R <= close_trigger_q:
                     self.outro_delays += 1
             if (
-                self.consec_repeat_blocks >= 2
-                and self.lyrics_mostly_done()
-                and self.R <= max(36, 2.5 * self.soft_margin_q)
+                (self.consec_repeat_blocks >= 2 and self.lyrics_mostly_done() and self.R <= max(36, 2.5 * self.soft_margin_q))
+                or (self.consec_repeat_blocks >= 3 and self.R <= max(48, 3.0 * self.soft_margin_q))
             ):
                 self.repeat_outro_triggers += 1
                 return self._commit_outro("injected")

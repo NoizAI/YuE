@@ -233,9 +233,11 @@ def test_guard_v9_guaranteed_outro_no_jump_skip_and_soft_landing():
     assert g.Q_total == 120
     g.feed("% verse\n")
     # Jump straight to 28 bars = 112q (R=8q) with only 1 vocal note emitted:
-    # MUST STILL inject % outro (no jump-window skip!).
+    # MUST STILL inject % outro (no jump-window skip!). Use distinct Ins bars so
+    # the runaway-repeat breaker doesn't fire first.
     for i in range(7):
-        out = _feed_pair(g, "C4|Z3|" if i == 0 else "Z4|", "C4|Z3|")
+        ins_bar = f"{'CDEFGAB'[i]}4|Z3|"
+        out = _feed_pair(g, "C4|Z3|" if i == 0 else "Z4|", ins_bar)
     assert out == "% outro\n"
     assert g.seen_outro is True
     assert g.outro_source == "injected"
@@ -368,6 +370,33 @@ def test_aesthetic_bo_score_v11_and_needs_bo2_retry():
     assert needs_bo2_retry(dict(good, motif_repetition=0.60)) is True
     assert needs_bo2_retry(dict(good, interlude_count=3)) is True
     assert needs_bo2_retry(dict(good, max_consec_repeat_blocks=2)) is True
+    assert needs_bo2_retry(dict(good, max_consec_sung_rest=5)) is True
+    assert needs_bo2_retry(dict(good, note_syl_ratio=0.75)) is True
+
+
+def test_guard_v9_verse_only_allows_chorus_and_caps_early_end_and_rep3():
+    # Verse-only auto-tagged lyrics (like 94091-105) must NOT ban chorus.
+    g = GuardV9(105, mode="base_guard_v9", lyrics="[Verse]\nline1\n[Verse]\nline2", style="Mandarin, Pop, 120 BPM, 4/4")
+    assert "chorus" not in g.forbidden
+    assert "bridge" in g.forbidden
+    assert "pre-chorus" in g.forbidden
+
+    # earliest_end_q capped to <= min(10s, 6%*target_s) in seconds.
+    g_slow = GuardV9(210, mode="base_guard_v9", lyrics="[Verse]\nhi\n[Chorus]\nbye", style="Mandarin, Pop, 126 BPM, 4/4")
+    _feed_header(g_slow, meter=None, bpm=126)
+    assert g_slow.earliest_end_q <= 21
+
+    # Runaway >=3 consecutive identical blocks triggers outro even when lyrics incomplete.
+    g_rep = GuardV9(270, mode="base_guard_v9", lyrics="[Verse]\n" + "一二三四五六七八九十\n" * 6, style="Mandarin, Pop, 120 BPM, 4/4")
+    _feed_header(g_rep, meter=None, bpm=120)
+    g_rep.feed("% verse\n")
+    g_rep.elapsed_q = 450
+    out = ""
+    for _ in range(3):
+        out = _feed_pair(g_rep, "C4|D4|E4|F4|", "G4|G4|G4|G4|")
+    assert g_rep.consec_repeat_blocks == 3
+    assert out == "% outro\n"
+    assert g_rep.repeat_outro_triggers == 1
 
 
 def test_duration_prompt_ids():

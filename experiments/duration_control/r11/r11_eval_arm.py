@@ -128,6 +128,10 @@ def needs_bo2_retry(row: dict) -> bool:
         return True
     if int(row.get("interlude_count") or 0) >= 3 or int(row.get("max_consec_repeat_blocks") or 0) >= 2:
         return True
+    if int(row.get("max_consec_sung_rest") or 0) > 4:
+        return True
+    if row.get("note_syl_ratio") is not None and float(row["note_syl_ratio"]) < 0.80:
+        return True
     return False
 
 
