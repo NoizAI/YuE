@@ -1,11 +1,12 @@
-"""Production Guard-v8 duration control and R10-C Stage-1 LoRA support for YuE2.
+"""Production Guard-v9 duration control and R10-C Stage-1 LoRA support for YuE2.
 
 Supports both:
-- Zero-training Guard-v8 (`mode="base_guard_v8"`, default `num_candidates=4` Bo4 or `1` N1)
-- Bundled R10-C Top-16 Attention LoRA + Guard-v8 (`mode="lora_guard_v8"`, default `num_candidates=1`)
+- Zero-training Guard-v9 (`mode="base_guard_v9"`, default `num_candidates=4` Bo4 or `1` N1)
+- Bundled R10-C Top-16 Attention LoRA + Guard-v9 (`mode="lora_guard_v9"`, default `num_candidates=1` + conditional Bo2)
 
-All heavy runtime dependencies (`torch`, `safetensors`, `huggingface_hub`) are imported lazily
-so pure-Python ABC parsing, Guard-v8 state checks, scoring, and unit tests work without a GPU.
+Legacy `*_guard_v8` mode names and `GuardV8` / `aesthetic_bo_score_v10` aliases remain supported.
+All heavy runtime dependencies (`torch`, `safetensors`, `huggingface_hub`, `numpy`) are imported lazily
+so pure-Python ABC parsing, Guard-v9 state checks, scoring, and unit tests work without a GPU.
 """
 from __future__ import annotations
 
@@ -40,8 +41,13 @@ from .protocol import (
 
 SUNG_SECTIONS = frozenset(("verse", "chorus", "pre-chorus", "bridge"))
 LOCKABLE_METERS = frozenset(("4/4", "3/4", "6/8", "2/4", "5/4", "12/8"))
-VALID_MODES = ("base_guard_v8", "lora_guard_v8", "nat_clean")
-_MODE_ALIASES = {"prompt_guard_v8": "lora_guard_v8"}
+VALID_MODES = ("base_guard_v9", "lora_guard_v9", "nat_clean")
+_MODE_ALIASES = {
+    "base_guard_v8": "base_guard_v9",
+    "lora_guard_v8": "lora_guard_v9",
+    "prompt_guard_v8": "lora_guard_v9",
+    "prompt_guard_v9": "lora_guard_v9",
+}
 
 DEFAULT_R10C_ADAPTER_REL = Path(
     "experiments/duration_control/checkpoints/r10c_top16_attn_ep1"
@@ -73,10 +79,10 @@ _PROMPT_BPM_RE = re.compile(r"\b(\d{2,3})\s*BPM\b", re.I)
 _PROMPT_METER_RE = re.compile(r"\b(2/4|3/4|4/4|5/4|6/8|7/8|12/8)\b")
 _ABC_BPM_RE = re.compile(r"^Q:1/4=(\d+)", re.M)
 _ABC_METER_RE = re.compile(r"^M:([^\n]+)", re.M)
-_SEC_HDR_RE = re.compile(r"^%(?:\s+\[left=\d+q\])?\s+([A-Za-z-]+)\b", re.M)
-_SECTION_LINE_RE = re.compile(r"^%(?:\s+\[left=\d+q\])?\s+([A-Za-z-]+)\b")
+_SEC_HDR_RE = re.compile(r"^%(?:\s+\[left=\d+[qs]\])?\s+([A-Za-z-]+)\b", re.M)
+_SECTION_LINE_RE = re.compile(r"^%(?:\s+\[left=\d+[qs]\])?\s+([A-Za-z-]+)\b")
 _LYR_HDR_RE = re.compile(r"\[\s*([a-zA-Z-]+)\s*\]")
-_OUTRO_LINE_RE = re.compile(r"^% +outros?\b", re.I | re.M)
+_OUTRO_LINE_RE = re.compile(r"^%(?:\s+\[left=\d+[qs]\])?\s+outros?\b", re.I | re.M)
 _SILENCE_LINE_RE = re.compile(r"^% +silence(?:d)?\b", re.I | re.M)
 _CHORD_QUOTES_RE = re.compile(r'"[^"]*"')
 _PITCH_RE = re.compile(r"[A-Ga-g]")
@@ -103,7 +109,7 @@ def default_r10c_adapter() -> Path:
     if not (path / "adapter_model.safetensors").is_file() or not (path / "adapter_config.json").is_file():
         raise FileNotFoundError(
             f"Bundled R10-C checkpoint not found at {path}. "
-            "Pass adapter_path=... explicitly or use mode='base_guard_v8'."
+            "Pass adapter_path=... explicitly or use mode='base_guard_v9'."
         )
     return path
 
@@ -563,12 +569,136 @@ def describe_abc(abc_text: str, truncated: bool = False, **info) -> dict:
     return row
 
 
+def sec_after_outro(abc: str | None) -> bool:
+    secs = section_list(abc)
+    if "outro" not in secs:
+        return False
+    return secs.index("outro") < len(secs) - 1
+
+
+def interlude_count(abc: str | None) -> int:
+    return sum(1 for s in section_list(abc) if s in ("interlude", "instrumental"))
+
+
+def last_bar_has_vocal(abc: str | None) -> bool:
+    """Return True if the very last non-empty measure of V: Vocal contains a pitched note."""
+    vlines = re.findall(r"^V: Vocal\n(?:(?:M|K):[^\n]+\n)*([^\n]+)", abc or "", re.M)
+    if not vlines:
+        return False
+    bars = [b.strip() for b in vlines[-1].rstrip("|").split("|") if b.strip()]
+    if not bars:
+        return False
+    last = bars[-1]
+    if re.fullmatch(r"Z\d*", last):
+        return False
+    return bool(_PITCH_RE.search(_CHORD_QUOTES_RE.sub("", last)))
+
+
+def outro_stats(abc: str | None) -> dict:
+    """Measure outro presence, bar count, vocal bar count, and post-outro restarts."""
+    text = abc or ""
+    secs = section_list(text)
+    has_outro = "outro" in secs
+    sao = has_outro and secs.index("outro") < len(secs) - 1
+    if not has_outro:
+        return {"has_outro": False, "outro_bars": 0, "outro_vocal_bars": 0, "sec_after_outro": False}
+    parts = list(_SEC_HDR_RE.finditer(text))
+    outro_bars = outro_vocal_bars = 0
+    for idx, m in enumerate(parts):
+        if m.group(1).lower().replace("prechorus", "pre-chorus") != "outro":
+            continue
+        start = m.end()
+        end = parts[idx + 1].start() if idx + 1 < len(parts) else len(text)
+        block = text[start:end]
+        for line in re.findall(r"^V: Vocal\n(?:(?:M|K):[^\n]+\n)*([^\n]+)", block, re.M):
+            for raw in line.rstrip("|").split("|"):
+                bar = raw.strip()
+                if not bar:
+                    continue
+                zm = re.fullmatch(r"Z(\d+)", bar)
+                if zm:
+                    outro_bars += int(zm.group(1))
+                else:
+                    outro_bars += 1
+                    if _PITCH_RE.search(_CHORD_QUOTES_RE.sub("", bar)):
+                        outro_vocal_bars += 1
+    return {
+        "has_outro": True,
+        "outro_bars": outro_bars,
+        "outro_vocal_bars": outro_vocal_bars,
+        "sec_after_outro": sao,
+    }
+
+
+def max_consec_repeat_blocks(abc: str | None) -> int:
+    """Max consecutive identical (Vocal line, Ins line) pairs in an ABC score."""
+    pairs = re.findall(
+        r"^V: Vocal\n(?:(?:M|K):[^\n]+\n)*([^\n]+)\nV: Ins\n(?:(?:M|K):[^\n]+\n)*([^\n]+)",
+        abc or "",
+        re.M,
+    )
+    if not pairs:
+        return 0
+    best = cur = 0
+    prev = None
+    for v, ins in pairs:
+        key = (re.sub(r"\s+", "", v), re.sub(r"\s+", "", ins))
+        if key == prev:
+            cur += 1
+        else:
+            prev = key
+            cur = 1
+        if cur > best:
+            best = cur
+    return best
+
+
+def raw_lyric_sung_sections(lyrics: str | None) -> list[str]:
+    out: list[str] = []
+    for s in _LYR_HDR_RE.findall(lyrics or ""):
+        norm = s.lower().replace("prechorus", "pre-chorus")
+        if norm in SUNG_SECTIONS:
+            out.append(norm)
+    return out
+
+
+def collapsed_lyric_sung_sections(lyrics: str | None) -> list[str]:
+    out: list[str] = []
+    for s in raw_lyric_sung_sections(lyrics):
+        if not out or out[-1] != s:
+            out.append(s)
+    return out
+
+
+def excess_sung_sections(lyrics: str | None, abc: str | None) -> int:
+    raw = raw_lyric_sung_sections(lyrics)
+    col = collapsed_lyric_sung_sections(lyrics)
+    abc_sung = [s for s in section_list(abc) if s in SUNG_SECTIONS]
+    allowed = max(len(raw), len(col) + 1)
+    return max(0, len(abc_sung) - allowed)
+
+
+def needs_bo2_retry(row: dict) -> bool:
+    """Return True when a single Guard-v9 draw should trigger one conditional retry."""
+    if not row.get("abc_valid") or row.get("truncated"):
+        return True
+    if row.get("end_reason") != "sampled_abc_end":
+        return True
+    if row.get("sec_after_outro") or row.get("last_bar_has_vocal"):
+        return True
+    if float(row.get("motif_repetition") or 0.0) > 0.52:
+        return True
+    if int(row.get("interlude_count") or 0) >= 3 or int(row.get("max_consec_repeat_blocks") or 0) >= 2:
+        return True
+    return False
+
+
 def _is_natural_end(row: dict) -> bool:
     return row.get("end_reason") == "sampled_abc_end" and row.get("outro_source") != "injected"
 
 
 def aesthetic_bo_score_v10(target_s: float, style: str, lyrics: str, row: dict) -> float:
-    """Bo4 selector: duration + Base NLL + lyric completeness + strict 1x BPM + meter + hooks."""
+    """Legacy Bo4 selector retained for backwards compatibility."""
     if not row.get("abc_valid") or row.get("truncated") or row.get("T_abc") is None:
         return 1e6
     abc = row.get("stripped_abc") or ""
@@ -606,6 +736,67 @@ def aesthetic_bo_score_v10(target_s: float, style: str, lyrics: str, row: dict) 
     )
 
 
+def aesthetic_bo_score_v11(target_s: float, style: str, lyrics: str, row: dict) -> float:
+    """Structure-first Bo selector with two-tier duration-feasibility gate."""
+    if not row.get("abc_valid") or row.get("truncated") or row.get("T_abc") is None:
+        return 2e6
+    abc = row.get("stripped_abc") or ""
+    tgt = float(target_s)
+    err_s = abs(float(row["T_abc"]) - tgt)
+    tol_s = max(5.0, 0.05 * tgt)
+    tier = 0 if err_s <= tol_s else 1
+
+    mrep = float(row.get("motif_repetition") or 0.0)
+    sung = float(row.get("vocal_sung_pct") or 0.0)
+    rest = int(row.get("max_consec_sung_rest") or 0)
+    ratio = row.get("note_syl_ratio")
+    if ratio is None:
+        ratio = note_syl_ratio(lyrics, abc)
+    ratio = float(ratio)
+    nll = row.get("mean_base_nll")
+    nll_v = float(nll) if (nll is not None and math.isfinite(nll)) else 0.3
+
+    if bpm_1x_matches(style, abc):
+        bpm_pen = 0.0
+    elif bpm_matches(style, abc):
+        bpm_pen = 2.5
+    else:
+        bpm_pen = 7.0
+
+    os_info = outro_stats(abc)
+    ic = interlude_count(abc)
+    rep_blocks = max_consec_repeat_blocks(abc)
+    end_pen = 0.0 if row.get("end_reason") == "sampled_abc_end" else 14.0
+    outro_pen = 0.0 if os_info["has_outro"] else 12.0
+    if os_info["has_outro"] and row.get("outro_source") == "injected":
+        outro_pen += 3.0
+    if os_info["outro_vocal_bars"] >= 3:
+        outro_pen += 10.0
+
+    score = (
+        0.35 * err_s
+        + 2.5 * max(0.0, err_s - 3.5)
+        + 1.2 * nll_v
+        + max(0.0, 0.88 - ratio) * 28.0
+        + max(0.0, ratio - 1.85) * 5.0
+        + max(0.0, mrep - 0.48) * 18.0
+        + max(0.0, 0.54 - sung) * 18.0
+        + max(0, rest - 3) * 3.0
+        + (0.0 if meter_matches(style, abc) else 10.0)
+        + bpm_pen
+        + (60.0 if os_info["sec_after_outro"] else 0.0)
+        + (18.0 if last_bar_has_vocal(abc) else 0.0)
+        + end_pen
+        + outro_pen
+        + (12.0 if (ic >= 3 or rep_blocks >= 2) else 0.0)
+        + 4.0 * excess_sung_sections(lyrics, abc)
+        + (10.0 if has_midsong_intro(abc) else 0.0)
+        + (8.0 if has_consec_interlude(abc) else 0.0)
+        + (8.0 if missing_sung_sections(lyrics, abc) else 0.0)
+    )
+    return float(tier * 1000.0 + score)
+
+
 # ---------------------------------------------------------------------------
 # Guard-v8 vocabulary & streaming state machine
 # ---------------------------------------------------------------------------
@@ -614,7 +805,7 @@ _VOCAB_CACHE: dict[object, dict[str, tuple[int, ...]]] = {}
 
 
 def build_guard_vocab(tokenizer) -> dict[str, tuple[int, ...]]:
-    """Build and cache token ID groups used by GuardV8 logits masks."""
+    """Build and cache token ID groups used by GuardV9 logits masks."""
     cache_key = getattr(tokenizer, "merge_file", None) or id(tokenizer)
     cached = _VOCAB_CACHE.get(cache_key)
     if cached is not None:
@@ -622,11 +813,14 @@ def build_guard_vocab(tokenizer) -> dict[str, tuple[int, ...]]:
 
     n_vocab = tokenizer._enc.n_vocab if hasattr(tokenizer, "_enc") else tokenizer.vocab_size
     starts: dict[str, set[int]] = {
-        s: set() for s in (*SUNG_SECTIONS, "meter", "key_change", "silence", "outro", "intro", "interlude", "tie")
+        s: set()
+        for s in (*SUNG_SECTIONS, "meter", "key_change", "silence", "outro", "intro", "interlude", "tie", "percent_all")
     }
     names = {k: ("pre" if k == "pre-chorus" else k) for k in SUNG_SECTIONS | {"silence", "outro"}}
     for i in range(n_vocab):
         piece = tokenizer.decode([i])
+        if piece.startswith("%"):
+            starts["percent_all"].add(i)
         stripped_ws = piece.lstrip(" \t")
         if stripped_ws.startswith("M"):
             starts["meter"].add(i)
@@ -700,21 +894,22 @@ def _count_bar_rests(line: str, consec: int) -> int:
     return consec
 
 
-class GuardV8:
-    """Streaming unclocked Guard-v8 state machine for YuE2 two-voice ABC planning.
+class GuardV9:
+    """Streaming unclocked Guard-v9 state machine for YuE2 two-voice ABC planning.
 
     Key protections:
     1. Header `M:` meter lock right after `X:1\\nT:\\n` when style specifies a standard meter.
-    2. Always bans mid-song `K:` key changes (and mid-song `M:` changes in duration-control modes).
-    3. Lyric-aware `% outro` delay while `emitted_vocal_notes < 0.88 * target_syllables` until `R <= 8q`.
-    4. Bans mid-song `% intro`, consecutive/excess/late `% interlude`, and non-lyric sung sections.
-    5. Caps intro duration on short songs, redirects >=3 consecutive sung-rest bars, and protects ties.
+    2. Always bans mid-song `K:` key changes (persisting in the final 128-token tail) and mid-song `M:` changes in duration-control modes.
+    3. Terminal `% outro` lock persisting even inside the final 128-token tail (zero post-outro restarts).
+    4. Wide soft-landing window + atomic guaranteed outro entry (no jump-window skip) + clean paired barline EOS guard.
+    5. Lyric-pressure dynamic intro/interlude gating, anti-ping-pong max interludes (<=2), monotonic lyric cursor, and repeat-block breaker.
+    6. Delayed `force_end()` safety floor so natural sampled endings win before any guillotine cut.
     """
 
     def __init__(
         self,
         target_s: float,
-        mode: str = "lora_guard_v8",
+        mode: str = "base_guard_v9",
         lyrics: str = "",
         style: str = "",
         use_section_guard: bool = True,
@@ -725,14 +920,19 @@ class GuardV8:
         self.anti_pad = self.duration_control
         self.target_s = float(target_s)
 
-        ordered = [
+        headers = {
             s.lower().replace("prechorus", "pre-chorus")
             for s in _LYR_HDR_RE.findall(lyrics or "")
-        ]
-        self.lyric_headers = set(ordered)
-        self.forbidden = tuple(sorted(SUNG_SECTIONS - self.lyric_headers)) if (use_section_guard and self.lyric_headers) else ()
-        self.first_sung = next((s for s in ordered if s in SUNG_SECTIONS), "verse")
-        self.resume_sung = next((s for s in ordered if s == "chorus"), self.first_sung)
+        }
+        self.lyric_headers = headers
+        self.forbidden = (
+            tuple(sorted(SUNG_SECTIONS - headers))
+            if (use_section_guard and headers and self.duration_control)
+            else ()
+        )
+        self.lyric_order = collapsed_lyric_sung_sections(lyrics or "")
+        self.sung_cursor = 0
+        self.visited_sung_count = 0
 
         req_meter = parse_prompt_meter(style)
         self.target_meter = req_meter if req_meter in LOCKABLE_METERS else None
@@ -758,13 +958,14 @@ class GuardV8:
         self.paired = False
         self.vocal_tie = False
         self.open_tie = False
-        self.after_close = False
-        self.skipped_ties = 0
         self.event: str | None = None
 
         self.Q_target: float | None = None
         self.Q_total: Fraction | int | None = None
         self.W_close: float | None = None
+        self.soft_margin_q: int = 8
+        self.earliest_end_q: int = 12
+        self.max_outro_bars: int = 8 if self.target_s <= 90 else 12
         self.tempo: int | None = None
         self.unit: Fraction | None = None
         self.active: tuple[int, int] | None = None
@@ -781,6 +982,10 @@ class GuardV8:
         self.intro_redirects = 0
         self.interlude_redirects = 0
         self.interlude_exits = 0
+        self.repeat_outro_triggers = 0
+        self._last_vocal_line: str | None = None
+        self._last_pair_key: tuple[str, str] | None = None
+        self.consec_repeat_blocks = 0
         self._in_tail = False
 
     @property
@@ -791,11 +996,41 @@ class GuardV8:
     def R(self):
         return self.Q_total - self.elapsed_q if self.Q_total is not None else float("inf")
 
+    @property
+    def remaining_s(self) -> float:
+        if self.Q_total is None or not self.tempo:
+            return float("inf")
+        return float(self.R) * 60.0 / float(self.tempo)
+
     def lyrics_mostly_done(self) -> bool:
         return self.target_syllables <= 0 or self.emitted_vocal_notes >= 0.88 * self.target_syllables
 
+    def _rem_syl_per_s(self) -> float:
+        rem_syl = max(0.0, float(self.target_syllables) - float(self.emitted_vocal_notes))
+        if rem_syl <= 0.0:
+            return 0.0
+        rs = self.remaining_s
+        if rs <= 0.0:
+            return float("inf")
+        return rem_syl / rs
+
+    def _is_tight_lyrics(self) -> bool:
+        if self.target_syllables <= 0:
+            return False
+        base_tight = (self.target_syllables / max(1.0, self.target_s)) > 1.25
+        if base_tight:
+            return True
+        return (not self.lyrics_mostly_done()) and (self._rem_syl_per_s() > 1.45)
+
     def _intro_cap(self) -> int | None:
-        if not self.anti_pad or "intro" in self.lyric_headers:
+        if not self.duration_control:
+            return None
+        if self._is_tight_lyrics():
+            if self.target_s <= 75:
+                return 2
+            if self.target_s <= 150:
+                return 4
+        if "intro" in self.lyric_headers:
             return None
         if self.target_s <= 55:
             return 2
@@ -806,34 +1041,79 @@ class GuardV8:
     def _interlude_cap(self) -> int:
         return 4 if self.target_s <= 90 else 8
 
-    def _max_interludes(self) -> int | None:
-        if "interlude" in self.lyric_headers:
-            return None
+    def _max_interludes(self) -> int:
         if self.target_s <= 55:
-            return 1
-        if self.target_s <= 90:
-            return 2
-        return None
+            return 0 if self._is_tight_lyrics() else 1
+        if self.target_s <= 120:
+            return 2 if "interlude" in self.lyric_headers else 1
+        return 2
+
+    def _interlude_allowed(self) -> bool:
+        if self.interlude_count >= self._max_interludes():
+            return False
+        if self._is_tight_lyrics() and not self.lyrics_mostly_done():
+            if not ("interlude" in self.lyric_headers and self._rem_syl_per_s() <= 1.2):
+                return False
+        if self.R <= self.W_close:
+            return False
+        if not self.lyrics_mostly_done() and self.R <= 24:
+            return False
+        return True
 
     def _max_redirects(self) -> int:
         return 1 if self.target_s <= 90 else 2
 
     def _max_exits(self) -> int:
-        return 1 if self.target_s <= 90 else 3
+        return 1 if self.target_s <= 90 else 2
+
+    def _advance_sung_cursor(self, sec: str) -> None:
+        if sec not in SUNG_SECTIONS:
+            return
+        self.visited_sung_count += 1
+        for idx in range(self.sung_cursor, len(self.lyric_order)):
+            if self.lyric_order[idx] == sec:
+                self.sung_cursor = idx + 1
+                return
+
+    def _next_sung_section(self) -> str | None:
+        if self.lyric_order and self.sung_cursor < len(self.lyric_order):
+            return self.lyric_order[self.sung_cursor]
+        if self.lyric_order and self.lyrics_mostly_done():
+            return None
+        if self.lyric_order:
+            return self.lyric_order[-1]
+        return "verse" if self.visited_sung_count == 0 else "chorus"
+
+    def _commit_outro(self, source: str) -> str:
+        """Atomic outro state mutation (never rolled back)."""
+        self.ready = False
+        self.outro_source = source
+        self.current_section = "outro"
+        self.seen_section = True
+        self.section_bars = 0
+        self.consec_sung_rest = 0
+        self.event = "outro"
+        self.injections += 1
+        return "% outro\n"
 
     def _emit_section(self, name: str) -> str:
+        sec = name.lower().replace("prechorus", "pre-chorus")
+        if sec == "outro":
+            return self._commit_outro("injected")
         self.event = "section_redirect"
         self.injections += 1
-        self.current_section = name.lower()
+        self.current_section = sec
         self.seen_section = True
         self.section_bars = 0
         self.consec_sung_rest = 0
         self.ready = False
-        if self.current_section in ("interlude", "instrumental"):
+        if sec in ("interlude", "instrumental"):
             self.interlude_count += 1
-        return f"% {name}\n"
+        elif sec in SUNG_SECTIONS:
+            self._advance_sung_cursor(sec)
+        return f"% {sec}\n"
 
-    def _header_line(self, line: str) -> bool:
+    def _header_or_music_line(self, line: str) -> bool:
         self.ready = self.paired = False
         if len(self.header) < 8:
             self.header.append(line)
@@ -841,15 +1121,24 @@ class GuardV8:
                 q = re.fullmatch(r"Q:1/4=([1-9]\d*)", self.header[4])
                 if not q or not line.startswith("K:") or not self.header[2].startswith("M:"):
                     raise ValueError("bad native header")
+                self.tempo = int(q.group(1))
+                self.unit = Fraction(self.header[3][2:])
                 self.meters = dict.fromkeys(("Vocal", "Ins"), meter_value(self.header[2][2:]))
-                self.Q_target = self.target_s * int(q.group(1)) / 60.0
-                self.Q_total = max(8, round(self.Q_target))
-                self.W_close = min(32.0, 0.25 * self.Q_target)
+                self.active = self.meters["Ins"]
+                self.Q_target = self.target_s * self.tempo / 60.0
+                self.Q_total = max(8, round(Fraction(str(self.target_s)) * self.tempo / 60))
+                self.W_close = min(32.0, float(self.Q_total) / 4.0)
+                self.soft_margin_q = min(24, max(8, round(0.06 * float(self.Q_total))))
+                self.earliest_end_q = min(36, max(12, round(0.10 * float(self.Q_total))))
                 return True
             return False
-        if line.startswith("% "):
+        if line.startswith("%"):
             if _OUTRO_LINE_RE.match(line) and not self.seen_outro:
                 self.outro_source = "natural"
+                self.current_section = "outro"
+                self.seen_section = True
+                self.section_bars = 0
+                self.consec_sung_rest = 0
             return False
         if line in ("V: Vocal", "V: Ins"):
             expected = "Vocal" if self.vocal == self.ins else "Ins"
@@ -869,6 +1158,7 @@ class GuardV8:
         if self.voice == "Vocal":
             self.vocal += bars
             self.vocal_tie = tied
+            self._last_vocal_line = line
         else:
             self.ins += bars
             meter = self.meters["Ins"]
@@ -880,6 +1170,15 @@ class GuardV8:
             self.elapsed_q += Fraction(4 * n * bars, d)
             self.paired = True
             self.ready = not (self.vocal_tie or tied)
+            pair_key = (
+                re.sub(r"\s+", "", self._last_vocal_line or ""),
+                re.sub(r"\s+", "", line),
+            )
+            if pair_key == self._last_pair_key:
+                self.consec_repeat_blocks += 1
+            else:
+                self._last_pair_key = pair_key
+                self.consec_repeat_blocks = 1
         self.voice = None
         return self.paired
 
@@ -887,7 +1186,7 @@ class GuardV8:
         if not self.duration_control or self.Q_total is None:
             return False
         if self.voice == "Vocal":
-            thr = 8 if not self.lyrics_mostly_done() else 16
+            thr = 8 if not self.lyrics_mostly_done() else max(16, self.soft_margin_q)
             return self.R <= thr
         if self.voice != "Ins" or self.vocal_tie:
             return False
@@ -896,8 +1195,9 @@ class GuardV8:
             return False
         n, d = self.meters["Ins"]
         next_r = self.R - Fraction(4 * n * needed, d)
-        end_thr = 8 if not self.lyrics_mostly_done() else max(8, self.W_close / 2)
-        if next_r <= end_thr:
+        if next_r <= max(8, self.soft_margin_q):
+            return True
+        if self.seen_outro and self.section_bars + needed >= 2 and next_r <= self.earliest_end_q:
             return True
         cap = self._intro_cap()
         if cap is not None and self.current_section == "intro" and self.section_bars + needed >= cap and next_r > self.W_close:
@@ -918,17 +1218,30 @@ class GuardV8:
             return True
         return False
 
-    def _consume_base(self, line: str) -> str:
-        if len(self.header) < 8:
-            if not self._header_line(line):
-                return ""
-            self.tempo = int(self.header[4].split("=")[1])
-            self.unit = Fraction(self.header[3][2:])
-            self.active = self.meters["Ins"]
-            self.Q_total = round(Fraction(str(self.target_s)) * self.tempo / 60)
-            self.W_close = min(32.0, self.Q_total / 4)
-            return ""
-        if line.startswith(("L:", "Q:")):
+    def _consume(self, line: str) -> str:
+        if (
+            len(self.header) >= 8
+            and self.voice == "Vocal"
+            and line
+            and not line.startswith(("L:", "Q:", "M:", "K:", "%"))
+        ):
+            added, self._vocal_note_tied = vocal_notes_in_line(line, self._vocal_note_tied)
+            self.emitted_vocal_notes += added
+
+        if len(self.header) >= 8 and line.startswith("%"):
+            m = _SECTION_LINE_RE.match(line)
+            if m:
+                sec = m.group(1).lower().replace("prechorus", "pre-chorus")
+                self.current_section = sec
+                self.seen_section = True
+                self.section_bars = 0
+                self.consec_sung_rest = 0
+                if sec in ("interlude", "instrumental"):
+                    self.interlude_count += 1
+                elif sec in SUNG_SECTIONS:
+                    self._advance_sung_cursor(sec)
+
+        if len(self.header) >= 8 and line.startswith(("L:", "Q:")):
             self.ready = False
             if line.startswith("L:"):
                 self.unit = Fraction(line[2:])
@@ -940,115 +1253,19 @@ class GuardV8:
                 self.Q_total = self.elapsed_q + self.R * Fraction(tempo, self.tempo)
                 self.tempo = tempo
             return ""
-        if not self._header_line(line):
-            return ""
-        self.open_tie = not self.ready
-        if not self.ready or not 0 <= self.R <= 16:
-            return ""
-        if self.duration_control and not self.seen_outro and 0 < self.R <= self.W_close / 2:
-            self.ready = False
-            self.outro_source = "injected"
-            return "% outro\n"
-        return ""
 
-    def _consume(self, line: str) -> str:
-        if (
+        prev_ins = self.ins
+        is_vocal_music = (
             len(self.header) >= 8
             and self.voice == "Vocal"
-            and line
+            and bool(line)
             and not line.startswith(("L:", "Q:", "M:", "K:", "%"))
-        ):
-            added, self._vocal_note_tied = vocal_notes_in_line(line, self._vocal_note_tied)
-            self.emitted_vocal_notes += added
+        )
+        paired = self._header_or_music_line(line)
 
-        if line.startswith("%"):
-            m = _SECTION_LINE_RE.match(line)
-            if m:
-                sec = m.group(1).lower().replace("prechorus", "pre-chorus")
-                self.current_section = sec
-                self.seen_section = True
-                self.section_bars = 0
-                self.consec_sung_rest = 0
-                if sec in ("interlude", "instrumental"):
-                    self.interlude_count += 1
-
-        prev_outro = self.outro_source
-        prev_inj = self.injections
-        out = ""
-        if not self.duration_control:
-            self._consume_base(line)
-        else:
-            prev_ins = self.ins
-            is_vocal_music = (
-                len(self.header) >= 8
-                and self.voice == "Vocal"
-                and bool(line)
-                and not line.startswith(("L:", "Q:", "M:", "K:"))
-            )
-            out = self._consume_base(line)
-            if is_vocal_music and self.current_section in SUNG_SECTIONS and not self.error:
-                self.consec_sung_rest = _count_bar_rests(line, self.consec_sung_rest)
-            if not self.error and out == "% outro\n" and self.R <= 4:
-                self.outro_source = prev_outro
-                self.injections = prev_inj
-                self.ready = True
-                out = ""
-            if not self.error:
-                bars = self.ins - prev_ins
-                if bars > 0:
-                    self.section_bars += bars
-                if not out and self.ready and bars > 0:
-                    if not self.seen_outro:
-                        n, d = self.meters["Ins"]
-                        block_q_est = Fraction(4 * n * 4, d)
-                        if 4 < self.R <= max(block_q_est, self.W_close / 2):
-                            self.ready = False
-                            self.outro_source = "injected"
-                            self.current_section = "outro"
-                            self.section_bars = 0
-                            self.consec_sung_rest = 0
-                            out = "% outro\n"
-                    if not out:
-                        intro_cap = self._intro_cap()
-                        if (
-                            intro_cap is not None
-                            and self.current_section == "intro"
-                            and self.section_bars >= intro_cap
-                            and self.R > self.W_close
-                        ):
-                            self.intro_redirects += 1
-                            out = self._emit_section(self.first_sung)
-                        elif (
-                            self.current_section in SUNG_SECTIONS
-                            and self.consec_sung_rest >= 3
-                            and not self.seen_outro
-                            and self.interlude_redirects < self._max_redirects()
-                        ):
-                            if self.R > self.W_close:
-                                self.interlude_redirects += 1
-                                max_int = self._max_interludes()
-                                allow_int = max_int is None or self.interlude_count < max_int
-                                target = "interlude" if allow_int else self.resume_sung
-                                out = self._emit_section(target)
-                            elif 4 < self.R <= self.W_close:
-                                self.ready = False
-                                self.outro_source = "injected"
-                                self.current_section = "outro"
-                                self.section_bars = 0
-                                self.consec_sung_rest = 0
-                                out = "% outro\n"
-                        elif (
-                            self.current_section in ("interlude", "instrumental")
-                            and self.section_bars >= self._interlude_cap()
-                            and self.R > self.W_close
-                            and self.interlude_exits < self._max_exits()
-                        ):
-                            self.interlude_exits += 1
-                            out = self._emit_section(self.resume_sung)
-
-        # Upgrade 1: Lock header M: line immediately after T: when style specifies a standard meter.
+        # Upgrade 1: Header M: meter lock immediately after T:.
         if (
-            not out
+            not paired
             and len(self.header) == 2
             and self.target_meter
             and not self._injected_meter
@@ -1056,41 +1273,101 @@ class GuardV8:
             and not self.error
         ):
             meter_line = f"M:{self.target_meter}"
-            self._header_line(meter_line)
+            self._header_or_music_line(meter_line)
             if not self.error and len(self.header) == 3:
                 self._injected_meter = True
                 self.meter_locked = True
                 return meter_line + "\n"
 
-        # Upgrade 2: Delay premature % outro until emitted vocal notes reach 88% of target syllables.
-        if self.duration_control and not self.error and not self.lyrics_mostly_done():
-            if out == "% outro\n" and self.R > 8:
-                self.outro_source = prev_outro
-                self.injections = prev_inj
-                self.ready = True
-                self.outro_delays += 1
-                return ""
-            if not out and self.ready and not self.seen_outro and 2 < self.R <= 8:
-                self.ready = False
-                self.outro_source = "injected"
-                self.current_section = "outro"
-                self.section_bars = 0
-                self.consec_sung_rest = 0
-                return "% outro\n"
+        if not paired or self.error:
+            if is_vocal_music and self.current_section in SUNG_SECTIONS and not self.error:
+                self.consec_sung_rest = _count_bar_rests(line, self.consec_sung_rest)
+            return ""
 
-        return out
+        if self.ins > 0:
+            self.open_tie = not self.ready
+        bars = self.ins - prev_ins
+        if bars > 0:
+            self.section_bars += bars
+
+        if not self.duration_control or not self.ready or bars <= 0:
+            return ""
+
+        n, d = self.meters["Ins"]
+        block_q = Fraction(4 * n * 4, d)
+
+        # 1. Guaranteed outro entry (atomic, NO jump-window skip!).
+        if not self.seen_outro:
+            close_trigger_q = max(block_q + 4, Fraction(self.soft_margin_q))
+            if self.lyrics_mostly_done() and self.R <= close_trigger_q:
+                return self._commit_outro("injected")
+            if not self.lyrics_mostly_done():
+                if self.R <= 8:
+                    return self._commit_outro("injected")
+                if self.R <= close_trigger_q:
+                    self.outro_delays += 1
+            if (
+                self.consec_repeat_blocks >= 2
+                and self.lyrics_mostly_done()
+                and self.R <= max(36, 2.5 * self.soft_margin_q)
+            ):
+                self.repeat_outro_triggers += 1
+                return self._commit_outro("injected")
+
+        # 2. Intro cap redirect.
+        intro_cap = self._intro_cap()
+        if (
+            intro_cap is not None
+            and self.current_section == "intro"
+            and self.section_bars >= intro_cap
+            and self.R > self.W_close
+            and not self.seen_outro
+        ):
+            self.intro_redirects += 1
+            nxt = self._next_sung_section() or "verse"
+            return self._emit_section(nxt)
+
+        # 3. Sung-rest redirect (>=3 consecutive rest bars inside a sung section).
+        if (
+            self.current_section in SUNG_SECTIONS
+            and self.consec_sung_rest >= 3
+            and not self.seen_outro
+            and self.interlude_redirects < self._max_redirects()
+        ):
+            if self.R > self.W_close:
+                self.interlude_redirects += 1
+                if self._interlude_allowed():
+                    return self._emit_section("interlude")
+                nxt = self._next_sung_section()
+                if nxt is None:
+                    if self.R <= max(32, 2 * self.soft_margin_q):
+                        return self._commit_outro("injected")
+                    return self._emit_section("chorus")
+                return self._emit_section(nxt)
+            return self._commit_outro("injected")
+
+        # 4. Long-interlude exit redirect (monotonic next unvisited section).
+        if (
+            self.current_section in ("interlude", "instrumental")
+            and self.section_bars >= self._interlude_cap()
+            and self.R > self.W_close
+            and not self.seen_outro
+            and self.interlude_exits < self._max_exits()
+        ):
+            self.interlude_exits += 1
+            nxt = self._next_sung_section()
+            if nxt is None:
+                if self.R <= max(32, 2 * self.soft_margin_q):
+                    return self._commit_outro("injected")
+                return self._emit_section("chorus")
+            return self._emit_section(nxt)
+
+        return ""
 
     def feed(self, piece: str) -> str:
         """Consume newly generated text, returning any forced suffix to inject."""
         self.event = None
         if self.error or not piece:
-            return ""
-        self.after_close = False
-        if not self.partial and piece == "%" and self.Q_total is not None:
-            self.partial = "%"
-            self.ready = False
-            if self.open_tie:
-                self.skipped_ties += 1
             return ""
         self.partial += piece
         self.ready = False
@@ -1108,47 +1385,70 @@ class GuardV8:
             self.error, self.ready = str(exc), False
         return ""
 
+    def _eos_eligible(self) -> bool:
+        """Require clean paired barline boundary for every sampled EOS."""
+        if not self.duration_control:
+            return True
+        if self.error or self.partial or not self.ready or self.voice is not None:
+            return False
+        if self.seen_outro and self.section_bars >= 2 and self.R <= self.earliest_end_q:
+            return True
+        if self.lyrics_mostly_done() and self.R <= self.soft_margin_q:
+            return True
+        return False
+
     def mask_end(self, step: int, limit: int) -> bool:
         self._in_tail = step >= limit - 128
-        if not self.duration_control:
+        if not self.duration_control or self.error:
             return False
-        return not self.error and step < limit - 128 and (not self.ready or self.R > 8)
+        if self._in_tail:
+            # Safety valve releases ABC_END only; terminal outro & K: bans stay active.
+            return False
+        return not self._eos_eligible()
 
     def bans(self, vocab: dict[str, tuple[int, ...]]) -> tuple[int, ...]:
         """Return token IDs disallowed at the current decoding boundary."""
-        if self.error or self._in_tail or len(self.header) < 8:
+        if self.error or len(self.header) < 8:
             return ()
+        ids: set[int] = set()
+
+        # Terminal outro lock persists even inside the final 128-token tail.
+        if self.duration_control and self.seen_outro and self.voice is None and self.partial == "":
+            ids.update(vocab.get("percent_all", ()))
+
+        # Mid-song K: ban persists even inside the final 128-token tail.
+        if self.voice and self.partial == "":
+            ids.update(vocab.get("key_change", ()))
+            self.key_change_bans += 1
+            if self.duration_control and not self._in_tail:
+                ids.update(vocab.get("meter", ()))
+
+        if self._in_tail:
+            return tuple(sorted(ids))
+
         if self.partial.startswith("%") and not self.partial[1:].strip():
             early = (
                 (self.R > self.W_close) or (not self.lyrics_mostly_done() and self.R > 8)
                 if self.duration_control
                 else False
             )
-            ids: set[int] = set(_SILENCE_TOKEN_IDS + (_OUTRO_TOKEN_IDS if early else ()))
+            ids.update(_SILENCE_TOKEN_IDS + (_OUTRO_TOKEN_IDS if early else ()))
             for name in (*self.forbidden, "silence", *(("outro",) if early else ())):
-                ids.update(vocab[name])
+                ids.update(vocab.get(name, ()))
+            if self.seen_outro:
+                for k in ("verse", "chorus", "pre-chorus", "bridge", "intro", "interlude", "outro"):
+                    ids.update(vocab.get(k, ()))
             if self.seen_section or self.ins > 0:
-                ids.update(vocab["intro"])
+                ids.update(vocab.get("intro", ()))
             if self.current_section in ("interlude", "instrumental"):
-                ids.update(vocab["interlude"])
-            if self.duration_control:
-                max_int = self._max_interludes()
-                if (
-                    self.R <= self.W_close
-                    or (not self.lyrics_mostly_done() and self.R <= 24)
-                    or (max_int is not None and self.interlude_count >= max_int)
-                ):
-                    ids.update(vocab["interlude"])
+                ids.update(vocab.get("interlude", ()))
+            if self.duration_control and not self._interlude_allowed():
+                ids.update(vocab.get("interlude", ()))
             return tuple(sorted(ids))
-        banned: set[int] = set()
-        if self.voice and self.partial == "":
-            banned.update(vocab["key_change"])
-            self.key_change_bans += 1
-            if self.duration_control:
-                banned.update(vocab["meter"])
+
         if self.duration_control and self._ban_boundary_tie():
-            banned.update(vocab["tie"])
-        return tuple(sorted(banned))
+            ids.update(vocab.get("tie", ()))
+        return tuple(sorted(ids))
 
     def mask(self, scores, step: int, limit: int, vocab: dict[str, tuple[int, ...]]) -> None:
         if self.mask_end(step, limit):
@@ -1167,16 +1467,22 @@ class GuardV8:
     def sampled_end(self, step: int, limit: int) -> None:
         if self.error:
             self.end_reason = "error_release"
-        elif self.duration_control and step >= limit - 128 and (not self.ready or self.R > 8):
+        elif self.duration_control and step >= limit - 128 and not self._eos_eligible():
             self.end_reason = "safety_valve"
         else:
             self.end_reason = "sampled_abc_end"
 
     def force_end(self) -> bool:
+        """Delayed guillotine safety floor — fires only after outro gave eligible EOS draws."""
         if not self.duration_control:
             return False
-        end_thr = 2 if not self.lyrics_mostly_done() else 4
-        return not self.error and self.ready and self.R <= end_thr
+        if self.error or self.partial or not self.ready or self.voice is not None:
+            return False
+        if self.seen_outro:
+            return self.section_bars >= 2 and (
+                self.R <= -self.soft_margin_q or self.section_bars >= self.max_outro_bars
+            )
+        return self.R <= -2 * self.soft_margin_q
 
     def report(self) -> dict:
         return {
@@ -1193,7 +1499,6 @@ class GuardV8:
             "guard_error": self.error,
             "end_reason": self.end_reason or "token_limit",
             "clean_end": self.ready,
-            "tie_section_skips": self.skipped_ties,
             "intro_redirects": self.intro_redirects,
             "interlude_redirects": self.interlude_redirects,
             "interlude_exits": self.interlude_exits,
@@ -1204,7 +1509,13 @@ class GuardV8:
             "target_syllables": self.target_syllables,
             "outro_delays": self.outro_delays,
             "key_change_bans": self.key_change_bans,
+            "consec_repeat_blocks": self.consec_repeat_blocks,
+            "repeat_outro_triggers": self.repeat_outro_triggers,
+            "soft_margin_q": self.soft_margin_q,
         }
+
+
+GuardV8 = GuardV9
 
 
 # ---------------------------------------------------------------------------
@@ -1230,13 +1541,49 @@ def duration_prompt_ids(
     return [EOD] + tokenizer.encode(prompt) + [ABC_START]
 
 
-def t4_frame_limits(t_abc_s: float) -> tuple[int, int]:
-    """Compute Stage-2 semantic frame window [min_frames, max_frames] at 25 Hz."""
+def t4_frame_limits(t_abc_s: float, target_s: float | None = None) -> tuple[int, int]:
+    """Compute product-contract anchored Stage-2 semantic frame window [min_frames, max_frames] at 25 Hz."""
     t = float(t_abc_s)
-    margin = min(6.0, 0.05 * t)
-    lo = math.ceil((48000 * (t - margin) + 64) / 1920)
-    hi = math.floor((48000 * (t + margin) + 64) / 1920)
-    return lo, hi
+    lo = t - min(6.0, 0.05 * t)
+    hi = t + min(8.0, 0.06 * t)
+    if target_s is not None:
+        tgt = float(target_s)
+        tol = max(6.0, 0.06 * tgt)
+        lo = max(lo, min(t - 3.0, tgt - tol))
+        hi = min(hi, max(t + 3.0, tgt + tol))
+    if hi <= lo:
+        hi = lo + 0.5
+    return math.ceil((48000 * lo + 64) / 1920), math.floor((48000 * hi + 64) / 1920)
+
+
+t4_frame_limits_v11 = t4_frame_limits
+
+
+def apply_cosine_fadeout(audio, sample_rate: int = 48000, fade_s: float = 1.5):
+    """Apply a smooth half-cosine fadeout on the last `fade_s` seconds (only for forced T4 cuts)."""
+    n_fade = min(len(audio), int(round(sample_rate * fade_s)))
+    if n_fade <= 1:
+        return audio
+    if isinstance(audio, list):
+        ramp = [0.5 * (1.0 + math.cos(math.pi * i / (n_fade - 1))) for i in range(n_fade)]
+        out = [row[:] if isinstance(row, list) else row for row in audio]
+        start = len(out) - n_fade
+        for i, r in enumerate(ramp):
+            idx = start + i
+            if isinstance(out[idx], list):
+                out[idx] = [v * r for v in out[idx]]
+            else:
+                out[idx] = out[idx] * r
+        return out
+    import numpy as np
+
+    out = audio.copy()
+    ramp = 0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, n_fade, dtype=np.float32)))
+    if out.ndim == 2:
+        out[-n_fade:] *= ramp[:, None]
+    else:
+        out[-n_fade:] *= ramp
+    return out
 
 
 def parse_lora_tensor_key(key: str) -> tuple[str, str]:
@@ -1404,11 +1751,11 @@ def _admit_batch_size(model, prefixes: list[list[int]], capacity: int) -> int:
     for size in range(len(prefixes), 0, -1):
         group = prefixes[:size]
         if max(map(len, group)) + capacity > CONTEXT:
-            raise ValueError("Prefix + Guard-v8 generation budget exceeds model context")
+            raise ValueError("Prefix + Guard-v9 generation budget exceeds model context")
         estimate = batch_memory_estimate(model, group, capacity)
         if estimate["allowed"]:
             return size
-    raise MemoryError("Even a single sequence failed AR memory admission for Guard-v8")
+    raise MemoryError("Even a single sequence failed AR memory admission for Guard-v9")
 
 
 def _decode_chunk(
@@ -1437,7 +1784,7 @@ def _decode_chunk(
     unmasked = replace(sampling, min_tokens=0)
     limit = sampling.max_tokens
     capacity = limit + 256
-    guards = [GuardV8(target_s, mode, lyrics, style=style, use_section_guard=use_section_guard) for _ in range(n)]
+    guards = [GuardV9(target_s, mode, lyrics, style=style, use_section_guard=use_section_guard) for _ in range(n)]
     device = next(model.parameters()).device
     rng_device = device if device.type in {"cpu", "cuda"} else torch.device("cpu")
     generators = [torch.Generator(device=rng_device).manual_seed(s) for s in seeds]
@@ -1550,9 +1897,27 @@ def _decode_chunk(
         row["meter_match"] = meter_matches(style, row["stripped_abc"]) if row["abc_valid"] else False
         row["bpm_1x_match"] = bpm_1x_matches(style, row["stripped_abc"]) if row["abc_valid"] else False
         row["bpm_match"] = bpm_matches(style, row["stripped_abc"]) if row["abc_valid"] else False
+        if row["abc_valid"]:
+            os_info = outro_stats(row["stripped_abc"])
+            row["sec_after_outro"] = os_info["sec_after_outro"]
+            row["outro_bars"] = os_info["outro_bars"]
+            row["outro_vocal_bars"] = os_info["outro_vocal_bars"]
+            row["last_bar_has_vocal"] = last_bar_has_vocal(row["stripped_abc"])
+            row["interlude_count"] = interlude_count(row["stripped_abc"])
+            row["max_consec_repeat_blocks"] = max_consec_repeat_blocks(row["stripped_abc"])
+            row["missing_sung_sections"] = missing_sung_sections(lyrics, row["stripped_abc"])
+        else:
+            row["sec_after_outro"] = False
+            row["outro_bars"] = 0
+            row["outro_vocal_bars"] = 0
+            row["last_bar_has_vocal"] = False
+            row["interlude_count"] = 0
+            row["max_consec_repeat_blocks"] = 0
+            row["missing_sung_sections"] = True
         row["seed"] = seeds[i]
         row["seconds"] = elapsed
         row["aesthetic_bo_score_v10"] = aesthetic_bo_score_v10(target_s, style, lyrics, row)
+        row["aesthetic_bo_score_v11"] = aesthetic_bo_score_v11(target_s, style, lyrics, row)
         results.append(row)
     return results
 
@@ -1563,9 +1928,10 @@ def plan_with_duration(
     lyrics: str,
     target_s: float,
     *,
-    mode: str = "lora_guard_v8",
+    mode: str = "base_guard_v9",
     adapter_path: str | Path | None = None,
     num_candidates: int | None = None,
+    conditional_bo2: bool | None = None,
     seed: int = 831001,
     cot: str = "full",
     request_id: str = "song",
@@ -1573,29 +1939,32 @@ def plan_with_duration(
     use_section_guard: bool = True,
     polish: bool = True,
 ) -> DurationPlanResult:
-    """Run Stage-1 Guard-v8 planning with optional bundled R10-C LoRA and BoN selection."""
+    """Run Stage-1 Guard-v9 planning with optional bundled R10-C LoRA, BoN, and conditional Bo2."""
     from .pipeline import SymbolicPlan
 
     mode = _normalize_mode(mode)
     if pipe.backend == "vllm":
-        raise ValueError("Duration-controlled Guard-v8 decoding requires backend='torch' or 'torch-eager'")
+        raise ValueError("Duration-controlled Guard-v9 decoding requires backend='torch' or 'torch-eager'")
     if num_candidates is None:
-        num_candidates = 4 if mode == "base_guard_v8" else 1
+        num_candidates = 4 if mode == "base_guard_v9" else 1
     if num_candidates < 1:
         raise ValueError("num_candidates must be >= 1")
+    if conditional_bo2 is None:
+        conditional_bo2 = mode == "lora_guard_v9" and num_candidates == 1
 
     sampling = resolve_sampling(abc_sampling, pipe.generation_config.abc)
     tok = pipe.tokenizer
     vocab = build_guard_vocab(tok)
-    duration_prompt = mode == "lora_guard_v8"
+    duration_prompt = mode == "lora_guard_v9"
     prefix = duration_prompt_ids(style, lyrics, tok, target_s if duration_prompt else None, cot=cot)
     seeds = [int(seed) + 1000 * k for k in range(num_candidates)]
-    track_nll = num_candidates > 1
+    track_nll = num_candidates > 1 or conditional_bo2
     capture = pipe.backend != "torch-eager" and pipe.device.type == "cuda"
 
     model = pipe._load_model()
-    ctx = lora_stage1_context(model, adapter_path) if mode == "lora_guard_v8" else nullcontext()
+    ctx = lora_stage1_context(model, adapter_path) if mode == "lora_guard_v9" else nullcontext()
     candidates: list[dict] = []
+    bo2_retried = False
     started = time.perf_counter()
     with ctx:
         cursor = 0
@@ -1620,8 +1989,28 @@ def plan_with_duration(
             )
             candidates.extend(chunk_rows)
             cursor += chunk_n
+        if conditional_bo2 and len(candidates) == 1 and needs_bo2_retry(candidates[0]):
+            bo2_retried = True
+            retry_rows = _decode_chunk(
+                model,
+                tok,
+                vocab,
+                style,
+                lyrics,
+                float(target_s),
+                mode,
+                [prefix],
+                [int(seed) + 1000],
+                sampling,
+                use_section_guard=use_section_guard,
+                polish=polish,
+                track_nll=track_nll,
+                capture=capture,
+            )
+            candidates.extend(retry_rows)
 
-    best = min(candidates, key=lambda r: r["aesthetic_bo_score_v10"])
+    best = min(candidates, key=lambda r: r["aesthetic_bo_score_v11"])
+    best_diag = {**best, "bo2_retried": bo2_retried}
     best_abc = best.get("stripped_abc") or ""
     # Stage-2 always runs on the unmodified native prompt prefix (no [Duration] header).
     if best_abc.strip():
@@ -1635,7 +2024,8 @@ def plan_with_duration(
     timing = {
         "seconds": time.perf_counter() - started,
         "output_tokens": best.get("tokens", 0),
-        "num_candidates": num_candidates,
+        "num_candidates": len(candidates),
+        "bo2_retried": bo2_retried,
         "mode": mode,
     }
     plan = SymbolicPlan(native_req, best_abc or None, abc_ids, native_prefix, timing, bool(best.get("truncated")))
@@ -1647,8 +2037,8 @@ def plan_with_duration(
         bpm=best.get("bpm"),
         bpm_polished=bool(best.get("bpm_polished")),
         abc_valid=bool(best.get("abc_valid")),
-        score=float(best["aesthetic_bo_score_v10"]),
-        diagnostics=best,
+        score=float(best["aesthetic_bo_score_v11"]),
+        diagnostics=best_diag,
         candidates=candidates,
     )
 
@@ -1658,11 +2048,12 @@ def generate_semantic_t4(
     plan,
     *,
     t_abc_s: float | None = None,
+    target_s: float | None = None,
     sampling=None,
     cancelled=None,
     on_token=None,
 ):
-    """Run Stage-2 semantic AR bounded by the T4 frame window `[T_abc +/- min(6s, 5%)]`."""
+    """Run Stage-2 semantic AR bounded by the product-anchored T4 frame window."""
     import torch
     from .cuda_graph import GraphAR
     from .pipeline import SemanticResult, SymbolicPlan
@@ -1683,7 +2074,7 @@ def generate_semantic_t4(
         score = parse_abc(plan.abc)
         t_abc_s = float(score.voices["Vocal"].time * 60 / score.bpm)
     sampling = resolve_sampling(sampling, pipe.generation_config.semantic)
-    lo, hi = t4_frame_limits(t_abc_s)
+    lo, hi = t4_frame_limits(t_abc_s, target_s=target_s)
     limit = min(hi + 1, CONTEXT - len(plan.prefix))
     if lo > limit:
         raise ValueError(f"T4 window [{lo}, {hi}] exceeds remaining context budget {limit}")
@@ -1759,9 +2150,10 @@ def generate_song_with_duration(
     lyrics: str,
     target_s: float,
     *,
-    mode: str = "lora_guard_v8",
+    mode: str = "base_guard_v9",
     adapter_path: str | Path | None = None,
     num_candidates: int | None = None,
+    conditional_bo2: bool | None = None,
     seed: int = 831001,
     cot: str = "full",
     request_id: str = "song",
@@ -1783,6 +2175,7 @@ def generate_song_with_duration(
         mode=mode,
         adapter_path=adapter_path,
         num_candidates=num_candidates,
+        conditional_bo2=conditional_bo2,
         seed=seed,
         cot=cot,
         request_id=request_id,
@@ -1793,6 +2186,7 @@ def generate_song_with_duration(
             pipe,
             plan_res.plan,
             t_abc_s=plan_res.t_abc_s,
+            target_s=target_s,
             sampling=semantic_sampling,
             cancelled=cancelled,
         )
@@ -1805,8 +2199,15 @@ def generate_song_with_duration(
         "target_s": plan_res.target_s,
         "t_abc_s": plan_res.t_abc_s,
         "bpm_polished": plan_res.bpm_polished,
+        "bo2_retried": bool(plan_res.diagnostics.get("bo2_retried", False)),
         "t4": bool(t4 and t4_meta is not None),
     }
     uid = identity({"request": plan_res.plan.request.to_dict(), "config": config, "weights": pipe.weights})
     song = pipe.render_ar(ARResult(semantic, config, uid, started), cancelled=cancelled)
+    if t4_meta is not None:
+        if t4_meta.get("end_reason") == "forced_music_end":
+            song.audio = apply_cosine_fadeout(song.audio, sample_rate=song.sample_rate, fade_s=1.5)
+            t4_meta["fadeout_applied"] = True
+        else:
+            t4_meta["fadeout_applied"] = False
     return song, plan_res, t4_meta

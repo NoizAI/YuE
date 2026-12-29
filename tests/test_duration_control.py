@@ -1,8 +1,9 @@
-"""Pure-Python unit tests for Guard-v8 duration control and bundled R10-C checkpoint."""
+"""Pure-Python unit tests for Guard-v9 duration control and bundled R10-C checkpoint."""
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 import struct
 import subprocess
@@ -17,21 +18,26 @@ if str(SRC) not in sys.path:
 
 from yue2.duration_control import (  # noqa: E402
     GuardV8,
+    GuardV9,
     aesthetic_bo_score_v10,
+    aesthetic_bo_score_v11,
+    apply_cosine_fadeout,
     build_guard_vocab,
     default_r10c_adapter,
     describe_abc,
     duration_prompt_ids,
+    needs_bo2_retry,
     parse_abc,
     parse_lora_tensor_key,
     polish_bpm,
     t4_frame_limits,
+    t4_frame_limits_v11,
 )
 from yue2.protocol import ABC_START, EOD, SongRequest, token_prefixes  # noqa: E402
 
 
 class _MockTokenizer:
-    """Tiny deterministic tokenizer implementing the surface used by GuardV8 & prompt IDs."""
+    """Tiny deterministic tokenizer implementing the surface used by GuardV9 & prompt IDs."""
 
     def __init__(self, extra_tokens=()):
         base = [
@@ -54,6 +60,7 @@ class _MockTokenizer:
             "pre",
             "bridge",
             "%",
+            "% verse",
             "\n",
         ]
         self.tokens = list(dict.fromkeys([*base, *extra_tokens]))
@@ -99,7 +106,7 @@ def _sample_abc(bpm: int = 120) -> str:
     )
 
 
-def _feed_header(guard: GuardV8, meter: str | None = "4/4", bpm: int = 120):
+def _feed_header(guard: GuardV9, meter: str | None = "4/4", bpm: int = 120):
     guard.feed("X:1\n")
     guard.feed("T:\n")
     if meter is not None:
@@ -114,18 +121,23 @@ def _feed_header(guard: GuardV8, meter: str | None = "4/4", bpm: int = 120):
         guard.feed(line)
 
 
+def _feed_pair(guard: GuardV9, vocal_line: str, ins_line: str) -> str:
+    guard.feed("V: Vocal\n")
+    guard.feed(vocal_line + "\n")
+    guard.feed("V: Ins\n")
+    return guard.feed(ins_line + "\n")
+
+
 def test_parse_abc_and_polish_bpm():
     abc = _sample_abc(bpm=120)
     score = parse_abc(abc)
     assert score.bpm == 120
-    # 4 bars of 4/4 = 16 quarter notes at 120 BPM = 8.0 seconds.
     desc = describe_abc(abc)
     assert desc["abc_valid"] is True
     assert desc["T_abc"] == pytest.approx(8.0)
     assert desc["seen_outro"] is True
     assert desc["meter"] == "4/4"
 
-    # Target 7.8s => speed up within +5% (123 BPM -> ~7.805s)
     new_abc, new_bpm, new_t, changed = polish_bpm(abc, target_s=7.8)
     assert changed is True
     assert 114 <= new_bpm <= 126
@@ -133,80 +145,164 @@ def test_parse_abc_and_polish_bpm():
     assert parse_abc(new_abc).bpm == new_bpm
 
 
-def test_t4_frame_limits():
+def test_t4_frame_limits_and_product_anchor():
+    assert t4_frame_limits_v11 is t4_frame_limits
     for t in (45.0, 75.0, 150.0, 270.0):
         lo, hi = t4_frame_limits(t)
-        margin = min(6.0, 0.05 * t)
+        lo_s = (1920 * lo - 64) / 48000
+        hi_s = (1920 * hi - 64) / 48000
         assert lo < hi
-        assert abs(((1920 * lo - 64) / 48000) - (t - margin)) <= 0.041
-        assert abs(((1920 * hi - 64) / 48000) - (t + margin)) <= 0.041
+        assert abs(lo_s - (t - min(6.0, 0.05 * t))) <= 0.041
+        assert abs(hi_s - (t + min(8.0, 0.06 * t))) <= 0.041
+
+    # Drifted T_abc=156s with target_s=150s must be anchored down near target+tol (159s)
+    lo_a, hi_a = t4_frame_limits(156.0, target_s=150.0)
+    hi_a_s = (1920 * hi_a - 64) / 48000
+    assert hi_a_s <= 159.05
+    assert lo_a < hi_a
 
 
-def test_guard_v8_header_meter_lock():
-    g = GuardV8(75, mode="lora_guard_v8", lyrics="[Verse]\nhello world", style="English, Pop, 92 BPM, 4/4")
+def test_apply_cosine_fadeout_pure_python():
+    samples = [[1.0, -1.0] for _ in range(100)]
+    faded = apply_cosine_fadeout(samples, sample_rate=10, fade_s=2.0)  # 20 samples
+    assert faded[0] == [1.0, -1.0]
+    assert faded[79] == [1.0, -1.0]
+    assert faded[80][0] == pytest.approx(1.0)
+    assert faded[90][0] == pytest.approx(0.5, abs=0.1)
+    assert abs(faded[-1][0]) < 1e-6
+    assert abs(faded[-1][1]) < 1e-6
+    # Original list untouched
+    assert samples[-1] == [1.0, -1.0]
+
+
+def test_guard_v9_aliases_header_meter_lock_and_open_tie():
+    assert GuardV8 is GuardV9
+    g = GuardV9(75, mode="lora_guard_v8", lyrics="[Verse]\nhello world", style="English, Pop, 92 BPM, 4/4")
+    assert g.mode == "lora_guard_v9"
     assert g.feed("X:1\n") == ""
     assert g.feed("T:\n") == "M:4/4\n"
     assert g.meter_locked is True
     assert g.header == ["X:1", "T:", "M:4/4"]
 
-    g34 = GuardV8(90, mode="base_guard_v8", lyrics="[Verse]\nhello", style="English, Folk, 84 BPM, 3/4")
-    assert g34.feed("X:1\n") == ""
-    assert g34.feed("T:\n") == "M:3/4\n"
-    assert g34.meter_locked is True
+    gb = GuardV9(90, mode="base_guard_v8", lyrics="[Verse]\nhello", style="English, Folk, 84 BPM, 3/4")
+    assert gb.mode == "base_guard_v9"
+    assert gb.feed("X:1\n") == ""
+    assert gb.feed("T:\n") == "M:3/4\n"
+    assert gb.meter_locked is True
+    # Completing header must NOT set open_tie=True
+    for line in (
+        "L:1/4\n",
+        "Q:1/4=84\n",
+        'V: Vocal clef=treble name="Vocal Melody" snm="Vocal"\n',
+        'V: Ins clef=treble name="Ins Melody" snm="Inst."\n',
+        "K:C\n",
+    ):
+        gb.feed(line)
+    assert gb.open_tie is False
+    assert gb.ins == 0
 
-    g_none = GuardV8(75, mode="base_guard_v8", lyrics="[Verse]\nhello", style="English, Pop, 92 BPM")
-    assert g_none.feed("X:1\n") == ""
-    assert g_none.feed("T:\n") == ""
-    assert g_none.meter_locked is False
+
+def test_guard_v9_terminal_outro_lock_and_tail_persistence():
+    tok = _MockTokenizer()
+    vocab = build_guard_vocab(tok)
+    lyrics = "[Verse]\nhello world\n[Chorus]\nsing along"
+    g = GuardV9(60, mode="base_guard_v9", lyrics=lyrics, style="English, Pop, 120 BPM, 4/4")
+    _feed_header(g, meter=None, bpm=120)
+    g.feed("% verse\n")
+    _feed_pair(g, "C4|D4|", "C4|D4|")
+    g.feed("% outro\n")
+    assert g.seen_outro is True
+
+    # At fresh line boundary, ALL percent-starting tokens are banned.
+    assert set(vocab["percent_all"]).issubset(set(g.bans(vocab)))
+
+    # Even inside the final 128-token safety tail, terminal outro lock AND K: ban persist!
+    assert g.mask_end(step=1900, limit=2000) is False
+    tail_bans = set(g.bans(vocab))
+    assert set(vocab["percent_all"]).issubset(tail_bans)
+    g.feed("V: Vocal\n")
+    tail_vocal_bans = set(g.bans(vocab))
+    assert set(vocab["key_change"]).issubset(tail_vocal_bans)
 
 
-def test_guard_v8_lyric_aware_outro_delay():
-    # 20 Chinese characters => target_syllables=20, 88% threshold=17.6
+def test_guard_v9_guaranteed_outro_no_jump_skip_and_soft_landing():
+    # 20 Chinese characters -> target_syllables=20, 88% threshold=17.6
     lyrics = "[Verse]\n一二三四五六七八九十\n一二三四五六七八九十"
-    g = GuardV8(60, mode="base_guard_v8", lyrics=lyrics, style="Mandarin, Pop, 120 BPM, 4/4")
+    g = GuardV9(60, mode="base_guard_v9", lyrics=lyrics, style="Mandarin, Pop, 120 BPM, 4/4")
     _feed_header(g, meter=None, bpm=120)
     assert g.Q_total == 120
     g.feed("% verse\n")
-    for i in range(6):
-        g.feed("V: Vocal\n")
-        g.feed("C4|Z3|\n" if i == 0 else "Z4|\n")
-        g.feed("V: Ins\n")
-        g.feed("C4|Z3|\n")
-    # 24 bars = 96q -> R=24q. Add 3 bars => 27 bars = 108q -> R=12q with only 1 vocal note.
-    g.feed("V: Vocal\n")
-    g.feed("Z3|\n")
-    g.feed("V: Ins\n")
-    assert g.feed("Z3|\n") == ""
-    assert g.outro_delays >= 1
-    assert g.seen_outro is False
-    assert g.force_end() is False
-
-    # Add 1 more bar => 28 bars = 112q -> R=8q -> injects % outro now.
-    g.feed("V: Vocal\n")
-    g.feed("Z|\n")
-    g.feed("V: Ins\n")
-    assert g.feed("Z|\n") == "% outro\n"
+    # Jump straight to 28 bars = 112q (R=8q) with only 1 vocal note emitted:
+    # MUST STILL inject % outro (no jump-window skip!).
+    for i in range(7):
+        out = _feed_pair(g, "C4|Z3|" if i == 0 else "Z4|", "C4|Z3|")
+    assert out == "% outro\n"
     assert g.seen_outro is True
+    assert g.outro_source == "injected"
 
-    # force_end threshold is R<=2 when lyrics incomplete, R<=4 when complete.
-    g.feed("V: Vocal\n")
-    g.feed("Z|\n")
-    g.feed("V: Ins\n")
-    g.feed("Z|\n")
+    # After 1 bar of outro: section_bars < 2 => EOS not yet eligible.
+    _feed_pair(g, "Z|", "Z|")
     assert g.R == 4
+    assert g.mask_end(step=100, limit=2000) is True
     assert g.force_end() is False
-    g.emitted_vocal_notes = 18
-    assert g.lyrics_mostly_done() is True
+
+    # After 2 bars of outro (R=0q <= earliest_end_q): EOS IS eligible, force_end STILL waits for -soft_margin_q!
+    _feed_pair(g, "Z|", "Z|")
+    assert g.R == 0
+    assert g.mask_end(step=100, limit=2000) is False
+    assert g.force_end() is False
+
+    # Past -soft_margin_q (-8q): delayed force_end fires.
+    _feed_pair(g, "Z2|", "Z2|")
+    assert g.R == -8
     assert g.force_end() is True
 
 
-def test_guard_v8_bans_midsong_key_meter_intro_consec_interlude():
+def test_guard_v9_tight_lyric_interlude_gating_and_monotonic_cursor():
+    tok = _MockTokenizer()
+    vocab = build_guard_vocab(tok)
+    # 100 chars in 45s -> density 2.22 syl/s (>1.25 tight!)
+    lyrics = "[Verse]\n" + "一二三四五六七八九十" * 5 + "\n[Chorus]\n" + "一二三四五六七八九十" * 5
+    g = GuardV9(45, mode="base_guard_v9", lyrics=lyrics, style="Mandarin, Pop, 120 BPM, 4/4")
+    _feed_header(g, meter=None, bpm=120)
+    assert g._is_tight_lyrics() is True
+    assert g._max_interludes() == 0
+    g.feed("% intro\n")
+    assert _feed_pair(g, "Z2|", "Z2|") == "% verse\n"
+    assert g.intro_redirects == 1
+    assert g.current_section == "verse"
+
+    # At "%", interlude must be banned due to tight lyrics.
+    g.feed("%")
+    assert set(vocab["interlude"]).issubset(set(g.bans(vocab)))
+    g.partial = ""
+
+    # 3 consecutive rest bars in verse -> redirects to chorus (NOT interlude!) via monotonic cursor.
+    assert _feed_pair(g, "Z3|", "Z3|") == "% chorus\n"
+    assert g.interlude_count == 0
+    assert g.current_section == "chorus"
+
+
+def test_guard_v9_repeat_block_breaker():
+    lyrics = "[Verse]\n一二三四"
+    g = GuardV9(60, mode="base_guard_v9", lyrics=lyrics, style="Mandarin, Pop, 120 BPM, 4/4")
+    _feed_header(g, meter=None, bpm=120)
+    g.feed("% verse\n")
+    # Advance to R=20q (<= max(36, 2.5*soft_margin_q)=36q) with lyrics done
+    for _ in range(6):
+        _feed_pair(g, "C4|D4|E4|F4|", "C4|D4|E4|F4|")
+    # Two identical blocks in a row while R<=36q triggers outro breaker
+    assert g.consec_repeat_blocks >= 2
+    assert g.seen_outro is True
+    assert g.repeat_outro_triggers >= 1
+
+
+def test_guard_v9_bans_midsong_key_meter_intro_consec_interlude():
     tok = _MockTokenizer()
     vocab = build_guard_vocab(tok)
     lyrics = "[Verse]\nhello world\n[Chorus]\nsing along"
 
-    # Duration-control mode bans both K: and M: mid-song.
-    g = GuardV8(75, mode="lora_guard_v8", lyrics=lyrics, style="English, Pop, 120 BPM, 4/4")
+    g = GuardV9(75, mode="lora_guard_v9", lyrics=lyrics, style="English, Pop, 120 BPM, 4/4")
     _feed_header(g, meter=None, bpm=120)
     g.feed("% verse\n")
     g.feed("V: Vocal\n")
@@ -214,7 +310,6 @@ def test_guard_v8_bans_midsong_key_meter_intro_consec_interlude():
     assert set(vocab["key_change"]).issubset(banned_mid)
     assert set(vocab["meter"]).issubset(banned_mid)
 
-    # After seen_section=True at "%", bans intro, silence, early outro, and forbidden bridge.
     g.feed("C4|\n")
     g.feed("V: Ins\n")
     g.feed("C4|\n")
@@ -225,56 +320,21 @@ def test_guard_v8_bans_midsong_key_meter_intro_consec_interlude():
     assert set(vocab["outro"]).issubset(banned_sec)
     assert set(vocab["bridge"]).issubset(banned_sec)
 
-    # Inside % interlude, consecutive interlude/instrumental tokens are banned.
     g.feed(" interlude\n")
     g.feed("%")
     assert set(vocab["interlude"]).issubset(set(g.bans(vocab)))
 
-    # nat_clean still bans mid-song K: key changes.
-    gn = GuardV8(75, mode="nat_clean", lyrics=lyrics, style="English, Pop, 120 BPM")
-    _feed_header(gn, meter="4/4", bpm=120)
-    gn.feed("% verse\n")
-    gn.feed("V: Vocal\n")
-    assert set(vocab["key_change"]).issubset(set(gn.bans(vocab)))
 
-
-def test_guard_v8_intro_cap_and_sung_rest_redirect():
-    g = GuardV8(45, mode="base_guard_v8", lyrics="[Verse]\nla la la la\n[Chorus]\nhey hey", style="English, Pop, 120 BPM, 4/4")
-    _feed_header(g, meter=None, bpm=120)
-    g.feed("% intro\n")
-    g.feed("V: Vocal\n")
-    g.feed("Z2|\n")
-    g.feed("V: Ins\n")
-    assert g.feed("Z2|\n") == "% verse\n"
-    assert g.intro_redirects == 1
-    assert g.current_section == "verse"
-
-    # 3 consecutive sung rest bars inside verse -> redirects to % interlude.
-    g.feed("V: Vocal\n")
-    g.feed("Z3|\n")
-    g.feed("V: Ins\n")
-    assert g.feed("Z3|\n") == "% interlude\n"
-    assert g.interlude_redirects == 1
-    assert g.interlude_count == 1
-
-    # Max redirects for <=90s is 1, so another 3 rest bars inside chorus does not redirect again.
-    g.feed("% chorus\n")
-    g.feed("V: Vocal\n")
-    g.feed("Z3|\n")
-    g.feed("V: Ins\n")
-    assert g.feed("Z3|\n") == ""
-    assert g.interlude_redirects == 1
-
-
-def test_aesthetic_bo_score_v10():
+def test_aesthetic_bo_score_v11_and_needs_bo2_retry():
     style = "Mandarin, Pop, 92 BPM, 4/4"
     lyrics = "[Verse]\n" + "一二三四五六七八九十\n" * 9
+    clean_abc = "M:4/4\nQ:1/4=92\n% verse\nV: Vocal\nC4|\n% outro\nV: Vocal\nZ|\n"
     good = {
         "abc_valid": True,
         "truncated": False,
         "T_abc": 75.0,
         "seen_outro": True,
-        "stripped_abc": "M:4/4\nQ:1/4=92\n% verse\n% outro\n",
+        "stripped_abc": clean_abc,
         "motif_repetition": 0.35,
         "vocal_sung_pct": 0.80,
         "max_consec_sung_rest": 1,
@@ -282,14 +342,32 @@ def test_aesthetic_bo_score_v10():
         "mean_base_nll": 0.30,
         "end_reason": "sampled_abc_end",
         "outro_source": "natural",
+        "sec_after_outro": False,
+        "last_bar_has_vocal": False,
+        "interlude_count": 0,
+        "max_consec_repeat_blocks": 1,
     }
-    base = aesthetic_bo_score_v10(75, style, lyrics, good)
-    assert base < aesthetic_bo_score_v10(75, style, lyrics, dict(good, note_syl_ratio=0.68))
-    assert base < aesthetic_bo_score_v10(75, style, lyrics, dict(good, stripped_abc="M:4/4\nQ:1/4=184\n% verse\n% outro\n"))
-    assert base < aesthetic_bo_score_v10(75, style, lyrics, dict(good, stripped_abc="M:3/4\nQ:1/4=92\n% verse\n% outro\n"))
-    assert base < aesthetic_bo_score_v10(75, style, lyrics, dict(good, stripped_abc="M:4/4\nQ:1/4=92\n% verse\n% intro\n% outro\n"))
-    assert base < aesthetic_bo_score_v10(75, style, lyrics, dict(good, stripped_abc="M:4/4\nQ:1/4=92\n% verse\n% interlude\n% interlude\n% outro\n"))
-    assert aesthetic_bo_score_v10(75, style, lyrics, dict(good, abc_valid=False)) == 1e6
+    base = aesthetic_bo_score_v11(75, style, lyrics, good)
+    assert base < 1000.0
+    # Two-tier duration feasibility gate pushes out-of-window candidates >= 1000
+    assert aesthetic_bo_score_v11(75, style, lyrics, dict(good, T_abc=82.0)) >= 1000.0
+    # Structural penalties
+    restart_abc = clean_abc + "% chorus\nV: Vocal\nC4|\n"
+    assert aesthetic_bo_score_v11(75, style, lyrics, dict(good, stripped_abc=restart_abc)) > base + 50.0
+    vocal_end_abc = "M:4/4\nQ:1/4=92\n% verse\nV: Vocal\nC4|\n% outro\nV: Vocal\nC4|\n"
+    assert aesthetic_bo_score_v11(75, style, lyrics, dict(good, stripped_abc=vocal_end_abc)) > base + 15.0
+    assert aesthetic_bo_score_v11(75, style, lyrics, dict(good, end_reason="aligned_abc_end")) > base + 10.0
+    assert aesthetic_bo_score_v11(75, style, lyrics, dict(good, abc_valid=False)) == 2e6
+    # Legacy v10 scorer still works
+    assert math.isfinite(aesthetic_bo_score_v10(75, style, lyrics, good))
+
+    assert needs_bo2_retry(good) is False
+    assert needs_bo2_retry(dict(good, end_reason="aligned_abc_end")) is True
+    assert needs_bo2_retry(dict(good, sec_after_outro=True)) is True
+    assert needs_bo2_retry(dict(good, last_bar_has_vocal=True)) is True
+    assert needs_bo2_retry(dict(good, motif_repetition=0.60)) is True
+    assert needs_bo2_retry(dict(good, interlude_count=3)) is True
+    assert needs_bo2_retry(dict(good, max_consec_repeat_blocks=2)) is True
 
 
 def test_duration_prompt_ids():
@@ -358,5 +436,7 @@ def test_cli_help():
     cli = REPO / "experiments/duration_control/run_duration_control.py"
     proc = subprocess.run([sys.executable, str(cli), "--help"], capture_output=True, text=True, check=False)
     assert proc.returncode == 0
-    for flag in ("--mode", "--target-s", "--adapter", "--candidates", "--plan-only"):
+    for flag in ("--mode", "--target-s", "--adapter", "--candidates", "--no-conditional-bo2", "--plan-only"):
         assert flag in proc.stdout
+    assert "base_guard_v9" in proc.stdout
+    assert "lora_guard_v9" in proc.stdout

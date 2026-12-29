@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-command CLI for YuE2 Guard-v8 duration control (zero-training or R10-C LoRA)."""
+"""One-command CLI for YuE2 Guard-v9 duration control (zero-training Bo4 or R10-C LoRA + conditional Bo2)."""
 from __future__ import annotations
 
 import argparse
@@ -22,10 +22,11 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--mode",
-        choices=("lora_guard_v8", "base_guard_v8", "nat_clean"),
-        default="lora_guard_v8",
-        help="lora_guard_v8 (default, R10-C Top-16 Attn LoRA + Guard-v8, N=1), "
-             "base_guard_v8 (zero-training Guard-v8, default Bo4), or nat_clean.",
+        choices=("base_guard_v9", "lora_guard_v9", "nat_clean", "base_guard_v8", "lora_guard_v8"),
+        default="base_guard_v9",
+        help="base_guard_v9 (default, zero-training Guard-v9 + Bo4), "
+             "lora_guard_v9 (R10-C Top-16 Attn LoRA + Guard-v9 + conditional Bo2), "
+             "nat_clean, or legacy *_guard_v8 aliases.",
     )
     parser.add_argument("--target-s", type=float, required=True, help="Target song duration in seconds.")
     parser.add_argument("--style", type=str, required=True, help="Style/tag prompt string.")
@@ -36,7 +37,12 @@ def parse_args(argv=None):
         "--candidates",
         type=int,
         default=None,
-        help="Stage-1 ABC draws (default: 1 for lora_guard_v8/nat_clean, 4 for base_guard_v8).",
+        help="Stage-1 ABC draws (default: 4 for base_guard_v9, 1 for lora_guard_v9/nat_clean).",
+    )
+    parser.add_argument(
+        "--no-conditional-bo2",
+        action="store_true",
+        help="Disable automatic conditional Bo2 retry when using lora_guard_v9 with 1 draw.",
     )
     parser.add_argument(
         "--adapter",
@@ -90,6 +96,7 @@ def main(argv=None) -> int:
                 mode=args.mode,
                 adapter_path=args.adapter,
                 num_candidates=args.candidates,
+                conditional_bo2=False if args.no_conditional_bo2 else None,
                 seed=args.seed,
             )
             out_dir = args.output
@@ -104,6 +111,9 @@ def main(argv=None) -> int:
                 "bpm_polished": plan_res.bpm_polished,
                 "abc_valid": plan_res.abc_valid,
                 "score": plan_res.score,
+                "end_reason": plan_res.diagnostics.get("end_reason"),
+                "outro_source": plan_res.diagnostics.get("outro_source"),
+                "bo2_retried": bool(plan_res.diagnostics.get("bo2_retried", False)),
                 "num_candidates": len(plan_res.candidates),
                 "output": str(out_dir),
             }
@@ -121,6 +131,7 @@ def main(argv=None) -> int:
             mode=args.mode,
             adapter_path=args.adapter,
             num_candidates=args.candidates,
+            conditional_bo2=False if args.no_conditional_bo2 else None,
             seed=args.seed,
             t4=not args.no_t4,
         )
@@ -137,7 +148,11 @@ def main(argv=None) -> int:
             "audio_s": round(len(song.audio) / song.sample_rate, 3),
             "bpm": plan_res.bpm,
             "bpm_polished": plan_res.bpm_polished,
+            "end_reason": plan_res.diagnostics.get("end_reason"),
+            "outro_source": plan_res.diagnostics.get("outro_source"),
+            "bo2_retried": bool(plan_res.diagnostics.get("bo2_retried", False)),
             "t4_end_reason": t4_meta["end_reason"] if t4_meta else None,
+            "fadeout_applied": bool(t4_meta.get("fadeout_applied", False)) if t4_meta else False,
             "num_candidates": len(plan_res.candidates),
             "output": saved,
         }
