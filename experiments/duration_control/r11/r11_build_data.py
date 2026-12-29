@@ -288,7 +288,6 @@ def build(num_shards=4, out_dir=CLEAN_V11):
         meter_mismatch_count=0,
         seen_outro_rate=1.0,
         roundtrip_rate=1.0,
-        zero_leakage=True,
         **leaks,
     )
     save(out_dir / "data_summary.json", summary)
