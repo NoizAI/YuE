@@ -139,6 +139,7 @@ def score_candidate(r, src_tag, blocked):
     }
     keep.setdefault("seed", SEED)
     keep.update(
+        id=f"{src_tag}-{r['source_id']}-{bucket}",
         source_id=str(r["source_id"]),
         stripped_abc=abc,
         T_abc=t_abc,
@@ -245,7 +246,7 @@ def build(num_shards=4, out_dir=CLEAN_V11):
     rep_pool = list(cond)
     rng.shuffle(rep_pool)
     rep_pool.sort(key=lambda r: (0 if r["src"].startswith("modern_") else 1, r["mrep"]))
-    replay = [dict(r, replay=True, target_s=int(round(r["T_abc"]))) for r in rep_pool[:n_rep]]
+    replay = [dict(r, id=f"{r['id']}-rep", replay=True, target_s=int(round(r["T_abc"]))) for r in rep_pool[:n_rep]]
     train = cond + replay
     rng.shuffle(train)
 
