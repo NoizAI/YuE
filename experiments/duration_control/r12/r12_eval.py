@@ -441,49 +441,65 @@ def run_r12_arm(args):
     t1_arm = args.arm_name + "-T1"
     t3_arm = args.arm_name + "-N1-T4"
 
-    progress = Progress("eval", len(epochs) * 2 * len(main) + len(pairs), path=out / "progress.json")
-    sweep, sampled_t1, sampled_t3 = {}, {}, {}
-    for epoch in epochs:
-        progress.update(operation="load " + epoch)
-        model = ev.model_for(out, epoch)
-        r_t1 = sample_with_mode_r12(model, main, t1_mode, t1_arm, flex=False, progress=progress, track_nll=False)
-        r_t1_pairs = sample_with_mode_r12(model, pairs, t1_mode, t1_arm, flex=False, progress=progress, track_nll=False)
-        t1_slope = ev.response(r_t1 + r_t1_pairs)["mean_slope"]
-        t1_m = dict(symbolic_summary_r12(r_t1), pair_slope=t1_slope)
-        r_t3 = sample_with_mode_r12(model, main, t3_mode, t3_arm, flex=False, progress=progress, track_nll=True)
-        t3_m = symbolic_summary_r12(r_t3)
-        sampled_t1[epoch] = r_t1 + r_t1_pairs
-        sampled_t3[epoch] = r_t3
-        sweep[epoch] = {"t1": t1_m, "t3": t3_m, "t1_slope": t1_slope}
-        save(out / "sweep.json", sweep)
-        del model
-        ev.release_cuda()
+    sweep_path = out / "sweep.json"
+    t3_path = out / f"{t3_arm}.json"
+    if sweep_path.exists() and t3_path.exists():
+        sweep = read(sweep_path)
+        selected = read(t3_path)
+        if set(epochs).issubset(sweep.keys()) and len(selected) == len(main):
+            best = max(epochs, key=lambda e: epoch_rank_v11(sweep[e]["t1"], sweep[e]["t3"], sweep[e]["t1_slope"]))
+            print(utc(), "REUSING_SWEEP", args.arm_name, "best=", best, flush=True)
+        else:
+            sweep = None
+            selected = None
+    else:
+        sweep = None
+        selected = None
 
-    best = max(epochs, key=lambda e: epoch_rank_v11(sweep[e]["t1"], sweep[e]["t3"], sweep[e]["t1_slope"]))
-    save(out / f"{t1_arm}.json", sampled_t1[best])
-    # Strict N=1 (ZERO CBo2 retry draws!) for 100% fair comparisons across arms.
-    selected = sampled_t3[best]
-    save(out / f"{t3_arm}.json", selected)
+    if sweep is None or selected is None:
+        progress = Progress("eval", len(epochs) * 2 * len(main) + len(pairs), path=out / "progress.json")
+        sweep, sampled_t1, sampled_t3 = {}, {}, {}
+        for epoch in epochs:
+            progress.update(operation="load " + epoch)
+            model = ev.model_for(out, epoch)
+            r_t1 = sample_with_mode_r12(model, main, t1_mode, t1_arm, flex=False, progress=progress, track_nll=False)
+            r_t1_pairs = sample_with_mode_r12(model, pairs, t1_mode, t1_arm, flex=False, progress=progress, track_nll=False)
+            t1_slope = ev.response(r_t1 + r_t1_pairs)["mean_slope"]
+            t1_m = dict(symbolic_summary_r12(r_t1), pair_slope=t1_slope)
+            r_t3 = sample_with_mode_r12(model, main, t3_mode, t3_arm, flex=False, progress=progress, track_nll=True)
+            t3_m = symbolic_summary_r12(r_t3)
+            sampled_t1[epoch] = r_t1 + r_t1_pairs
+            sampled_t3[epoch] = r_t3
+            sweep[epoch] = {"t1": t1_m, "t3": t3_m, "t1_slope": t1_slope}
+            save(sweep_path, sweep)
+            del model
+            ev.release_cuda()
 
-    meta = dict(
-        phase="phase2_r12",
-        best_epoch=best,
-        sweep=sweep,
-        clocked=True,
-        closing_syntax="end",
-        guard="v12_n1",
-        t1_mode=t1_mode,
-        t3_mode=t3_mode,
-        n_draws=1,
-        mean_draws=1.0,
-        t1_valid=sweep[best]["t1"]["n_valid"],
-        t1_MAE_s=sweep[best]["t1"]["MAE_s"],
-        t1_w5=sweep[best]["t1"]["within_5s_all"],
-        t1_w10pct=sweep[best]["t1"]["within_10pct_all"],
-        t1_slope=sweep[best]["t1_slope"],
-        **_val_metrics_for_epoch(out, best),
-        **training_info(out, best),
-    )
+        best = max(epochs, key=lambda e: epoch_rank_v11(sweep[e]["t1"], sweep[e]["t3"], sweep[e]["t1_slope"]))
+        save(out / f"{t1_arm}.json", sampled_t1[best])
+        # Strict N=1 (ZERO CBo2 retry draws!) for 100% fair comparisons across arms.
+        selected = sampled_t3[best]
+        save(t3_path, selected)
+
+    tr_meta = {**training_info(out, best), **_val_metrics_for_epoch(out, best)}
+    meta = {
+        **tr_meta,
+        "phase": "phase2_r12",
+        "best_epoch": best,
+        "sweep": sweep,
+        "clocked": True,
+        "closing_syntax": "end",
+        "guard": "v12_n1",
+        "t1_mode": t1_mode,
+        "t3_mode": t3_mode,
+        "n_draws": 1,
+        "mean_draws": 1.0,
+        "t1_valid": sweep[best]["t1"]["n_valid"],
+        "t1_MAE_s": sweep[best]["t1"]["MAE_s"],
+        "t1_w5": sweep[best]["t1"]["within_5s_all"],
+        "t1_w10pct": sweep[best]["t1"]["within_10pct_all"],
+        "t1_slope": sweep[best]["t1_slope"],
+    }
     return render_and_score_r12(out, panel, selected, t3_arm, meta, flex=False)
 
 
