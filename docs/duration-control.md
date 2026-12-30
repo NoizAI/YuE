@@ -1,62 +1,66 @@
-# Duration Control for YuE2 (`Guard-v9` & `R10-C` LoRA)
+# Duration Control for YuE2 (`Guard-v9-Flex`, `Guard-v12` & Bundled `R12` / `R10-C` LoRAs)
 
-`src/yue2/duration_control.py` provides self-contained, production-ready duration control for `m-a-p/YuE2-3B` without modifying any existing core `src/yue2/*.py` module and without requiring `peft` at inference time.
+`src/yue2/duration_control.py` provides self-contained, production-ready duration control for `m-a-p/YuE2-3B` without modifying any other core `src/yue2/*.py` module and without requiring `peft` at inference time.
 
-## Two Recommended Modes
+## Recommended Modes
 
-1. **Zero-Training Guard-v9 + Aesthetic/Structure Bo4 (`mode="base_guard_v9"`, default & Track-1 leader)**
-   - Uses **only frozen `m-a-p/YuE2-3B`** with **`Guard-v9`**, `±5%` integer BPM polish, two-tier duration-feasible **`aesthetic_bo_score_v11`** (`num_candidates=4` default; pass `1` for `N=1`), and **product-anchored Stage-2 T4** (with 1.5s half-cosine fadeout only on `forced_music_end`).
-   - Requires zero extra adapter weights and leads all Track-1 arms on `effective_pass_rate` (**66.7%**), `natural_end_rate` (**83.3%**), `lyric_complete_rate` (**83.3%**), `CER` (**29.8%**), and `WER` (**15.3%**).
+1. **Zero-Training `Guard-v9-Flex` (`mode="base_guard_v9_flex"`, default)**
+   - Uses **only frozen `m-a-p/YuE2-3B`** with flexible `±5%` (capped at `10s`) seconds-based budgets, lyric-first outro delay up to `-0.5 * tol_s`, deadband `±5%` integer BPM polish, chord-stripped vocal-melody loop penalties (`aesthetic_bo_score_v12`), and product-anchored Stage-2 T4 (+ 1.5s half-cosine fadeout only on `forced_music_end`).
+   - Leads both fair `N=1` (`eff=54.5%`) and `Bo4` (`eff=66.7%`) benchmarks with zero extra weights. Set `num_candidates=1` for single-draw `N=1` or leave at default `4` for `Bo4`.
 
-2. **LoRA + Guard-v9 + Conditional Bo2 (`mode="lora_guard_v9"`)**
-   - Uses the bundled 3.6 MB **`R10-C` Top-16 Attention LoRA (`epoch1`)** (or any `--adapter` directory / HF repo) temporarily merged into Stage-1 AR layers `L12–L27` `self_attn.{q,k,v,o}_proj`, plus **`Guard-v9`**, `±5%` integer BPM polish, automatic **conditional Bo2 retry** when the first draw trips structural checks (`needs_bo2_retry`), and **product-anchored Stage-2 T4**.
-   - Restores the exact original BF16 base weights before Stage-2 semantic AR, NAR, and VAE run — zero 3B model reload, 100% pure frozen Base audio synthesis.
+2. **Zero-Training Strict `Guard-v9` (`mode="base_guard_v9"`)**
+   - Tighter duration target matching with `Guard-v9`, `aesthetic_bo_score_v11`, and product-anchored Stage-2 T4 (`Bo4` default).
 
-Legacy `*_guard_v8` mode strings and `GuardV8` / `aesthetic_bo_score_v10` aliases remain supported for backwards compatibility.
+3. **Clocked `R12` (`mode="r12_guard_v12_flex"` / `mode="r12_guard_v12"`, strict `N=1` default)**
+   - Uses unambiguous inline `% [left=XXs] <section>` and standalone `% [end=XXs]` closing cues trained on 100% strict natural-end data (`clean_natural_v11`, 0 hard cuts, 0 post-outro restarts).
+   - Default adapter is **`r12d`** (`L8–27 full, r=8, β=0.30`, `val_kl_music=0.0243`, **`vloop=0`**); pass `adapter_path="r12c"` for the lighter **`L12–27 Attn-only`** adapter (`r=16, 3.67M` params, `0` MLP edits, lowest `N=1` `AL_CER=21.1%`).
+   - Temporarily merges LoRA weights into Stage-1 AR and restores exact original BF16 base weights bit-for-bit before Stage-2 semantic AR, NAR, and VAE.
 
-## What Changed in `Guard-v9` (Fixing All 12-Case Product Audit Issues)
+4. **Legacy `lora_guard_v9` & `*_guard_v8` aliases**
+   - Retained for backwards compatibility using the bundled `R10-C` Top-16 Attention checkpoint (`r10c_top16_attn_ep1`).
 
-- **Terminal `% outro` lock (persisting in 128-token tail)**: once `% outro` is emitted (naturally or by guard), all `%`-starting tokens are banned even inside the final safety-valve tail — eliminating post-outro restarts (`sec_after_outro = 0` across all 4 Track-1 arms).
-- **Clean paired barline EOS guard (`_eos_eligible`)**: every sampled `ABC_END` requires a complete, untied paired `(Vocal, Ins)` barline boundary.
-- **Wide soft-landing window & guaranteed outro entry**: `soft_margin_q = min(24, max(8, round(0.06 * Q_total)))` and `earliest_end_q = min(36, max(12, round(0.10 * Q_total)))` with atomic `_commit_outro()` (no jump-window skip even if a 4-bar block crosses `R <= 8q` or `R < 0q`) and a delayed `force_end()` safety floor — lifting `sampled_abc_end` from `4%–8%` to `50%–75%`.
-- **Lyric-pressure dynamic gating**: detects tight lyric density (`>1.25 syl/s` or remaining `>1.45 syl/s`) to tighten intro caps and suppress unnecessary interludes; caps interludes at `<=2`, tracks a monotonic lyric section cursor, and trips a repeat-block circuit breaker (`consec_repeat_blocks >= 2`).
-- **Header `M:` meter lock & persistent mid-song `K:` ban**: injects `M:<meter>` right after `X:1\nT:\n` when style specifies a standard meter (`4/4`, `3/4`, `6/8`, `2/4`, `5/4`, `12/8`) and bans mid-song `K:` key changes even in the final 128-token tail.
-- **Two-tier structure-first Bo selector (`aesthetic_bo_score_v11`)**: enforces a duration-feasibility tier (`|T_abc - target_s| <= max(5s, 5%)`) before ranking by ending cleanliness, zero post-outro restarts, lyric completeness, `1x` BPM, meter, and Base NLL.
-- **Product-anchored Stage-2 T4 + fadeout**: clamps semantic AR `MUSIC_END` to `[t - min(6s, 5%), t + min(8s, 6%)]` anchored against `target_s ± max(6s, 6%)` at 25 Hz (`1920 / 48000` s/frame, 64-sample offset), applying a smooth 1.5s half-cosine fadeout ONLY when `forced_music_end` fires.
+## Key Upgrades in `Guard-v9-Flex` & `R12 Guard-v12`
 
-## Verified Track-1 `Guard-v9` Benchmark
+- **Unambiguous `% [end=XXs]` closing syntax (`R12`)**: separates closing cues from inline `% [left=XXs] <section>` headers, raising unguarded `T1` syntax validity from `11/24` to **`22–23/24`** with `P(ABC_END | 0s) = 94%–96%`.
+- **Flexible `±5%` (cap `10s`) contract**: seconds-based budgets avoid choking high-BPM tracks; lyric-first outro delay protects trailing lyrics before injecting `% outro`; deadband BPM polish avoids unnecessary tempo warps inside `±max(0.75, 0.65 * tol_s)`.
+- **Chord-stripped vocal-melody loop detection (`vocal_motif_loops`) & `aesthetic_bo_score_v12`**: detects robotic transposed-chord loops (e.g. `"C"c4d4e4g4|"Am"c4d4e4g4`) and penalizes surplus vocal notes (`note_syl_ratio > 1.35`).
+- **Four structural safety fixes**: terminal `% outro` lock persisting in the final 128-token tail (`sec_after_outro = 0`), `[Verse]`-only auto-tagged lyrics keep `chorus` allowed, `earliest_end_q` capped in seconds on slow BPMs, and `consec_repeat_blocks >= 3` outro circuit breaker.
+- **Persistent mid-song `K:` ban & header `M:` meter lock**: eliminates mid-song voice key-change errors and meter drift.
+- **Product-anchored Stage-2 T4 + fadeout**: smooth 1.5s half-cosine fadeout applied **only** when `forced_music_end` fires.
 
-Evaluated on 24 prompts with **independent per-song deterministic seeds** (12 rendered to 48 kHz stereo FLAC via real Stage-2 T4 + Whisper ASR).
+## Verified Benchmarks
 
-### Symbolic & Audio Metrics
+### Fair Strict `N=1` Comparison (R12 Full vs Attn-only vs Double-KL, Anti-Loop Whisper)
 
-| Arm | Draws (Mean) | Valid | Sym <=5s | Sym MAE | Sampled EOS | No Outro | Sec After Outro | Last Bar Vocal | Interludes >=3 | FLAC | Audio <=10% | Audio MAE | MAPE | Forced T4 |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`Base-Guard-v9-Bo4-T4`** | **4.00** | **24/24** | **95.8%** | **1.76s** | **17/24 (70.8%)** | **0** | **0** | **0** | **0** | **12/12** | **100%** | **2.09s** | **1.37%** | **0.0%** |
-| `Base-Guard-v9-N1-T4` | 1.00 | 23/24 | 70.8% | 3.66s | 12/24 (50.0%) | 0 | 0 | 2 | 0 | 12/12 | 100% | 3.53s | 2.60% | 0.0% |
-| `R9-A-v9-CBo2-T4` | 1.79 | 24/24 | 91.7% | 1.81s | 18/24 (75.0%) | 0 | 0 | 1 | 0 | 12/12 | 100% | 2.65s | 1.99% | 0.0% |
-| `R10-C-v9-CBo2-T4` | 1.92 | 24/24 | 100% | 1.01s | 14/24 (58.3%) | 0 | 0 | 1 | 0 | 12/12 | 100% | 2.38s | 1.87% | 8.3% |
+| Arm (`N=1`, zero CBo2) | Scope / Params | `β` | `val_kl_music` ↓ | `P(EOS@0s)` | `T1` Valid / MAE / Slope | `sao` / `vloop` ↓ | Audio MAE | `eff` / `nat` / `lyr` / `rep` | `AL_CER / AL_WER` ↓ |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Base-Guard-v9Flex-N1`** | Frozen Base | — | `0.000` | — | — | `0` / `1` | `5.62s` | **`54.5%`** / `63.6%` / `81.8%` / **`81.8%`** | `26.1% / 15.8%` |
+| `R12-A` (ep3) | `L0–27 full` (17.4M) | `0.15` | `0.0384` | `94.0%` | `22/24` / `41.4s` / `+0.35` | `0` / `3` | `2.94s` | `18.2%` / `36.4%` / `90.9%` / `45.5%` | `40.7% / 31.5%` |
+| `R12-B` (ep3) | `L0–27 attn` (6.4M) | `0.15` | `0.0357` | `93.6%` | `23/24` / `33.7s` / `+0.28` | `0` / `3` | `3.44s` | `8.3%` / `25.0%` / `91.7%` / `75.0%` | `30.3% / 17.5%` |
+| **`R12-C` (ep2)** | `L12–27 attn` (3.7M) | `0.15` | `0.0331` | **`95.7%`** | `23/24` / `35.2s` / `+0.14` | `0` / **`1`** | **`2.45s`** | `18.2%` / `36.4%` / `90.9%` / `45.5%` | **`25.1% / 15.3%`** |
+| **`R12-D` (ep5)** | `L8–27 full` (6.2M) | **`0.30`** | **`0.0243`** | `95.1%` | `22/24` / **`31.9s`** / **`+0.36`** | `0` / **`0`** | `2.89s` | `36.4%` / **`72.7%`** / `90.9%` / `54.5%` | `28.2% / 17.2%` |
+| `R12-C-v12Flex-N1` | `L12–27 attn` (3.7M) | `0.15` | `0.0331` | `95.7%` | — | `0` / `1` | `3.38s` | `36.4%` / `54.5%` / `90.9%` / `54.5%` | **`21.1%`** / `27.1%` |
+| `R12-D-v12Flex-N1` | `L8–27 full` (6.2M) | `0.30` | `0.0243` | `95.1%` | — | `0` / **`0`** | `6.35s` | `27.3%` / `54.5%` / `90.9%` / `54.5%` | `30.4%` / **`11.3%`** |
 
-All 4 arms achieved `meter_match_rate = 100%`, `bad_24_count = 0`, `key_change_error_count = 0`, `midsong_intro_count = 0`, and `consec_interlude_count = 0`.
+### Fair `Bo4 vs Bo4` Comparison (Flex `±5% / 10s`)
 
-### Product KPIs & Separated ASR (12 Rendered Songs)
+| Arm (`Bo4`, 4 draws) | FLAC | `nat_eos` / `lbv` / `vloop` | Audio MAE | `eff` / `nat` / `lyr` / `rep` | `AL_CER / AL_WER` ↓ |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| **`Base-Guard-v9Flex-Bo4`** | `12/12` | — | `3.88s` | **`66.7%`** / **`83.3%`** / `83.3%` / — | `28.6% / 14.1%` *(std ASR)* |
+| **`R12-D-v12Flex-Bo4`** | `12/12` | `15/24` / **`0`** / **`0`** | **`3.59s`** | `50.0%` / `58.3%` / **`91.7%`** / **`75.0%`** | **`21.3%`** / `27.2%` |
+| `R11-E-ep2-v9Flex-Bo4` | `12/12` | **`18/24`** / **`0`** / `2` | `4.38s` | `33.3%` / **`83.3%`** / `83.3%` / `66.7%` | `46.9%` / **`6.4%`** |
 
-| Arm | Effective Pass | Natural End | Lyric Complete | No Excess Repeat | Lyric Recall | Last Line Hit | zh CER (Clean) | en WER (Clean) |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`Base-Guard-v9-Bo4-T4`** | **66.7% (8/12)** | **83.3% (10/12)** | **83.3% (10/12)** | **75.0% (9/12)** | **87.6%** | **91.7%** | **29.8%** | **15.3%** |
-| `Base-Guard-v9-N1-T4` | 41.7% (5/12) | 58.3% (7/12) | 83.3% (10/12) | 75.0% (9/12) | 86.0% | 91.7% | 45.5% | 31.5% |
-| `R9-A-v9-CBo2-T4` | 33.3% (4/12) | 75.0% (9/12) | 83.3% (10/12) | 75.0% (9/12) | 82.2% | 83.3% | 51.3% | 31.2% |
-| `R10-C-v9-CBo2-T4` | 25.0% (3/12) | 66.7% (8/12) | 75.0% (9/12) | 41.7% (5/12) | 83.8% | 83.3% | 33.8% | 16.8% |
+*(Strict `Guard-v9` reference: `Base-Guard-v9-Bo4-T4` achieved `24/24` valid, `12/12` FLAC, `MAE=2.09s`, `eff=66.7%`, `nat=83.3%`, `lyr=83.3%`, `rep=75.0%`, `CER=29.8%`, `WER=15.3%`, `forced_t4=0.0%`.)*
 
-*(Legacy reference — `Guard-v8` `R10-C-N1-T4` scored `MAE = 1.73s`, `CER = 36.8%`, `WER = 17.0%`, `5:2` vs `Base-Guard-v8-N1-T4` and `4:2` vs `Base-Guard-v8-Bo4-T4` in dual-order AB+BA blind audits before product-level structural metrics were introduced.)*
+## Bundled Sanitized Checkpoints
 
-## Bundled Checkpoint
+All bundled configs set `base_model_name_or_path = "m-a-p/YuE2-3B"` with zero local `/workspace` paths and zero `peft` runtime dependency:
 
-- **Path**: `experiments/duration_control/checkpoints/r10c_top16_attn_ep1/`
-- **Weights**: `adapter_model.safetensors` (`3,687,000` bytes / `3.6 MB`, `128` BF16 tensors)
-- **SHA256**: `d00651693bd86784260a444665f501dc24ef4113d134ed9c7bb0445e7287599b`
-- **Config**: `adapter_config.json` (`base_model_name_or_path = "m-a-p/YuE2-3B"`, `r=8`, `lora_alpha=16`, `L12–L27` `self_attn.{q,k,v,o}_proj`, `1.84M` params, `0` MLP / `0` NAR edits)
-- **Zero-`peft` loading**: `lora_stage1_context()` loads `adapter_model.safetensors` directly via `safetensors`, merges `scale * (B @ A)` in-place for Stage-1 CUDA Graph decoding, and restores the saved CPU BF16 weights bit-for-bit in `finally:`. It also accepts a local directory or Hugging Face repo ID via `adapter_path=...`.
+| Shorthand | Path | Scope | Rank / Alpha | Tensors (BF16) | Bytes | SHA256 |
+| --- | --- | --- | :---: | :---: | :---: | --- |
+| **`r12d`** *(default for `r12_*`)* | `experiments/duration_control/checkpoints/r12d_l8_full_kl030_ep5/` | `L8–27 self_attn+mlp` (`β=0.30`) | `8 / 16` | `280` | `12,488,720` | `642620b86ac9bdda267bc9c4b439fd4a302960adc0f5c65f8ce78ab1f6fb3768` |
+| **`r12c`** | `experiments/duration_control/checkpoints/r12c_top16_attn_ep2/` | `L12–27 self_attn` (`0` MLP edits) | `16 / 32` | `128` | `7,357,184` | `d12873402ba05e47d5950a0065aa1b583d27b39c20e79584e168f2780b9cb8b5` |
+| **`r10c`** *(legacy default for `lora_guard_v9`)* | `experiments/duration_control/checkpoints/r10c_top16_attn_ep1/` | `L12–27 self_attn` (`0` MLP edits) | `8 / 16` | `128` | `3,687,000` | `d00651693bd86784260a444665f501dc24ef4113d134ed9c7bb0445e7287599b` |
 
 ## Python API
 
@@ -66,62 +70,53 @@ from yue2.duration_control import generate_song_with_duration
 
 pipe = YuE2Pipeline.from_pretrained("m-a-p/YuE2-3B", backend="torch")
 
-# 1. Recommended: Zero-training Guard-v9 + structure-first Bo4 + T4 (no adapter needed)
-song_zt, plan_zt, t4_zt = generate_song_with_duration(
-    pipe,
-    style="Mandarin, modern R&B pop, warm Rhodes, tight drums, 92 BPM, 4/4",
-    lyrics="[Verse]\n...\n[Chorus]\n...",
-    target_s=75,
-    mode="base_guard_v9",
-    num_candidates=4,  # default; set to 1 for single-draw N=1
-)
-song_zt.save("base_v9_bo4_75s.flac")
-
-# 2. LoRA option: bundled R10-C LoRA + Guard-v9 + conditional Bo2 + T4
+# 1. Recommended: Zero-training Guard-v9-Flex (±5%/10s) + Bo4 + T4
 song, plan_res, t4_meta = generate_song_with_duration(
     pipe,
     style="Mandarin, modern R&B pop, warm Rhodes, tight drums, 92 BPM, 4/4",
     lyrics="[Verse]\n...\n[Chorus]\n...",
     target_s=75,
-    mode="lora_guard_v9",
+    mode="base_guard_v9_flex",
+    num_candidates=4,  # set to 1 for single-draw N=1
 )
-song.save("r10c_v9_75s.flac")
+song.save("base_v9flex_bo4_75s.flac")
+
+# 2. Clocked R12-D (L8-27, beta=0.30, vloop=0) or R12-C (L12-27 Attn-only)
+song_r12, plan_r12, t4_r12 = generate_song_with_duration(
+    pipe,
+    style="Mandarin, modern R&B pop, warm Rhodes, tight drums, 92 BPM, 4/4",
+    lyrics="[Verse]\n...\n[Chorus]\n...",
+    target_s=75,
+    mode="r12_guard_v12_flex",
+    adapter_path="r12d",  # or "r12c"
+)
+song_r12.save("r12d_v12flex_75s.flac")
 ```
 
 ## CLI Quickstart
 
 ```bash
-# Recommended: Zero-training Guard-v9 + Bo4 + T4
+# Recommended: Zero-training Guard-v9-Flex + Bo4 + T4
 python3 experiments/duration_control/run_duration_control.py \
-  --mode base_guard_v9 \
+  --mode base_guard_v9_flex \
   --candidates 4 \
   --target-s 75 \
   --style "Mandarin, modern R&B pop, warm Rhodes, tight drums, 92 BPM, 4/4" \
   --lyrics-file lyrics.txt \
-  --output base_v9_bo4_75s.flac
+  --output base_v9flex_bo4_75s.flac
 
-# LoRA option: R10-C LoRA + Guard-v9 + conditional Bo2 + T4
+# Clocked R12-C (L12-27 Attn-only) or R12-D (L8-27, beta=0.30) strict N=1
 python3 experiments/duration_control/run_duration_control.py \
-  --mode lora_guard_v9 \
+  --mode r12_guard_v12_flex \
+  --adapter r12c \
   --target-s 75 \
   --style "Mandarin, modern R&B pop, warm Rhodes, tight drums, 92 BPM, 4/4" \
   --lyrics-file lyrics.txt \
-  --output r10c_v9_75s.flac
-
-# Stage-1 symbolic planning only
-python3 experiments/duration_control/run_duration_control.py \
-  --mode base_guard_v9 \
-  --target-s 75 \
-  --style "English, synth-pop, crisp drums, 110 BPM, 4/4" \
-  --lyrics-file lyrics.txt \
-  --plan-only \
-  --output plan_out/
+  --output r12c_v12flex_75s.flac
 ```
 
 ## Running Unit Tests
 
-The pure-Python unit test suite runs without `torch`, `safetensors`, `numpy`, or a GPU:
-
 ```bash
-PYTHONPATH=src pytest -v tests/test_duration_control.py
+PYTHONPATH=src pytest -v tests/test_duration_control.py experiments/duration_control/r11/test_r11.py experiments/duration_control/r12/test_r12.py
 ```

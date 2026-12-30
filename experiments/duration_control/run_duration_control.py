@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-command CLI for YuE2 Guard-v9 duration control (zero-training Bo4 or R10-C LoRA + conditional Bo2)."""
+"""One-command CLI for YuE2 Guard-v9/v9-Flex & R12 Guard-v12/v12-Flex duration control."""
 from __future__ import annotations
 
 import argparse
@@ -22,10 +22,21 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--mode",
-        choices=("base_guard_v9", "lora_guard_v9", "nat_clean", "base_guard_v8", "lora_guard_v8"),
-        default="base_guard_v9",
-        help="base_guard_v9 (default, zero-training Guard-v9 + Bo4), "
-             "lora_guard_v9 (R10-C Top-16 Attn LoRA + Guard-v9 + conditional Bo2), "
+        choices=(
+            "base_guard_v9_flex",
+            "base_guard_v9",
+            "r12_guard_v12_flex",
+            "r12_guard_v12",
+            "lora_guard_v9",
+            "nat_clean",
+            "base_guard_v8",
+            "lora_guard_v8",
+        ),
+        default="base_guard_v9_flex",
+        help="base_guard_v9_flex (default, zero-training Guard-v9-Flex ±5%%/10s + Bo4), "
+             "base_guard_v9 (strict Guard-v9 + Bo4), "
+             "r12_guard_v12_flex / r12_guard_v12 (clocked R12 LoRA, strict N=1 default), "
+             "lora_guard_v9 (legacy R10-C Top-16 Attn LoRA + conditional Bo2), "
              "nat_clean, or legacy *_guard_v8 aliases.",
     )
     parser.add_argument("--target-s", type=float, required=True, help="Target song duration in seconds.")
@@ -37,19 +48,19 @@ def parse_args(argv=None):
         "--candidates",
         type=int,
         default=None,
-        help="Stage-1 ABC draws (default: 4 for base_guard_v9, 1 for lora_guard_v9/nat_clean).",
+        help="Stage-1 ABC draws (default: 4 for base_guard_v9*, 1 for r12_*/lora_guard_v9/nat_clean).",
     )
     parser.add_argument(
         "--no-conditional-bo2",
         action="store_true",
-        help="Disable automatic conditional Bo2 retry when using lora_guard_v9 with 1 draw.",
+        help="Disable automatic conditional Bo2 retry when using legacy lora_guard_v9 with 1 draw.",
     )
     parser.add_argument(
         "--adapter",
         type=str,
         default=None,
-        help="Local LoRA adapter directory or Hugging Face repo ID "
-             "(defaults to bundled R10-C epoch1 checkpoint).",
+        help="Shorthand ('r12d' default for r12_*, 'r12c', 'r10c' default for lora_guard_v9), "
+             "local LoRA adapter directory, or Hugging Face repo ID.",
     )
     parser.add_argument("--model", type=str, default="m-a-p/YuE2-3B", help="Base YuE2 model ID or local path.")
     parser.add_argument("--vae", type=str, default="m-a-p/YuE2-Vae", help="YuE2 VAE model ID or local path.")
@@ -113,6 +124,8 @@ def main(argv=None) -> int:
                 "score": plan_res.score,
                 "end_reason": plan_res.diagnostics.get("end_reason"),
                 "outro_source": plan_res.diagnostics.get("outro_source"),
+                "vocal_motif_1bar_max": plan_res.diagnostics.get("vocal_motif_1bar_max"),
+                "vocal_motif_2bar_max": plan_res.diagnostics.get("vocal_motif_2bar_max"),
                 "bo2_retried": bool(plan_res.diagnostics.get("bo2_retried", False)),
                 "num_candidates": len(plan_res.candidates),
                 "output": str(out_dir),
@@ -150,6 +163,8 @@ def main(argv=None) -> int:
             "bpm_polished": plan_res.bpm_polished,
             "end_reason": plan_res.diagnostics.get("end_reason"),
             "outro_source": plan_res.diagnostics.get("outro_source"),
+            "vocal_motif_1bar_max": plan_res.diagnostics.get("vocal_motif_1bar_max"),
+            "vocal_motif_2bar_max": plan_res.diagnostics.get("vocal_motif_2bar_max"),
             "bo2_retried": bool(plan_res.diagnostics.get("bo2_retried", False)),
             "t4_end_reason": t4_meta["end_reason"] if t4_meta else None,
             "fadeout_applied": bool(t4_meta.get("fadeout_applied", False)) if t4_meta else False,

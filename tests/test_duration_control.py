@@ -19,19 +19,31 @@ if str(SRC) not in sys.path:
 from yue2.duration_control import (  # noqa: E402
     GuardV8,
     GuardV9,
+    GuardV9Flex,
+    GuardV12,
+    GuardV12Flex,
+    aesthetic_bo_score_flex,
     aesthetic_bo_score_v10,
     aesthetic_bo_score_v11,
+    aesthetic_bo_score_v12,
     apply_cosine_fadeout,
     build_guard_vocab,
     default_r10c_adapter,
+    default_r12c_adapter,
+    default_r12d_adapter,
     describe_abc,
     duration_prompt_ids,
+    flex_tol_s,
     needs_bo2_retry,
     parse_abc,
     parse_lora_tensor_key,
     polish_bpm,
+    polish_bpm_flex,
+    resolve_adapter_dir,
     t4_frame_limits,
+    t4_frame_limits_flex,
     t4_frame_limits_v11,
+    vocal_motif_loops,
 )
 from yue2.protocol import ABC_START, EOD, SongRequest, token_prefixes  # noqa: E402
 
@@ -467,5 +479,123 @@ def test_cli_help():
     assert proc.returncode == 0
     for flag in ("--mode", "--target-s", "--adapter", "--candidates", "--no-conditional-bo2", "--plan-only"):
         assert flag in proc.stdout
-    assert "base_guard_v9" in proc.stdout
-    assert "lora_guard_v9" in proc.stdout
+    for mode in ("base_guard_v9_flex", "base_guard_v9", "r12_guard_v12_flex", "r12_guard_v12", "lora_guard_v9"):
+        assert mode in proc.stdout
+
+
+def test_flex_tol_deadband_polish_and_t4_flex():
+    assert flex_tol_s(45.0) == pytest.approx(2.25)
+    assert flex_tol_s(150.0) == pytest.approx(7.5)
+    assert flex_tol_s(270.0) == pytest.approx(10.0)
+
+    abc = _sample_abc(bpm=120)  # 8.0s
+    _, bpm_same, _, changed_same = polish_bpm_flex(abc, target_s=8.5)
+    assert changed_same is False and bpm_same == 120
+    _, bpm_new, t_new, changed_new = polish_bpm_flex(abc, target_s=7.0)
+    assert changed_new is True and abs(t_new - 7.0) < abs(8.0 - 7.0) and bpm_new >= 120
+
+    lo, hi = t4_frame_limits_flex(150.0, target_s=150.0)
+    assert lo < hi
+
+
+def test_guard_v9_flex_and_v12_clocked_closing_cue():
+    tok = _MockTokenizer(extra_tokens=["% verse"])
+    vocab = build_guard_vocab(tok)
+    g12 = GuardV12(16.0, mode="r12_guard_v12", lyrics="[Verse]\n" + "word " * 80, style="120 BPM Pop")
+    assert g12.clocked is True
+    _feed_header(g12, meter="4/4", bpm=120)
+    assert g12.feed("%") == " [left=16s]"
+    g12.feed(" verse\n")
+    # 4 bars at 120 BPM = 16q = 8s -> remaining_s=8s -> % [end=8s]\n
+    out = _feed_pair(g12, "C4|D4|E4|F4|", "G4|A4|G4|F4|")
+    assert out == "% [end=8s]\n"
+    assert g12._after_closing_cue is True
+    bans = set(g12.bans(vocab))
+    assert set(vocab["chorus"]).issubset(bans)
+    assert set(vocab["percent_cross"]).issubset(bans)
+    g12.feed("V")
+    assert g12._after_closing_cue is False
+
+    # Describe cleanly strips both [left=XXs] and [end=XXs]
+    raw_abc = _sample_abc(bpm=120).replace("% verse\n", "% [left=8s] verse\n").replace("% outro\n", "% [end=4s]\n% [left=4s] outro\n")
+    desc = describe_abc(raw_abc)
+    assert desc["abc_valid"] is True
+    assert "[left=" not in desc["stripped_abc"] and "[end=" not in desc["stripped_abc"]
+
+    # GuardV12Flex delays outro past remaining_s=4s when lyrics are incomplete
+    gf = GuardV12Flex(60.0, mode="r12_guard_v12_flex", lyrics="[Verse]\n" + "word " * 200, style="120 BPM Pop")
+    _feed_header(gf, meter="4/4", bpm=120)
+    gf.feed("%")
+    gf.feed(" verse\n")
+    forced = []
+    for k in range(7):
+        forced.append(_feed_pair(gf, f"C4|D4|E4|{'FG'[k % 2]}4|", f"G4|A4|B4|{'CD'[k % 2]}4|"))
+    assert not any("outro" in x for x in forced)
+    assert any(x.startswith("% [end=") for x in forced)
+    assert gf.outro_source is None
+    assert "outro" in _feed_pair(gf, "C4|D4|E4|F4|", "G4|A4|B4|C4|")
+
+    # GuardV9Flex alias instantiates unclocked flex cleanly
+    gv9f = GuardV9Flex(60.0, mode="base_guard_v9_flex", lyrics="[Verse]\nhi", style="120 BPM Pop")
+    assert gv9f.clocked is False and gv9f.tol_s == pytest.approx(3.0)
+
+
+def test_vocal_motif_loops_and_score_v12_regression():
+    looped = (
+        "X:1\nT:\nM:4/4\nL:1/16\nQ:1/4=128\nV: Vocal\nV: Ins\nK:C\n"
+        "% chorus\nV: Vocal\n"
+        '"C"c4d4e4g4|"C"a4g4e4d4|"Am"c4d4e4g4|"Am"a4g4e4d4|\n'
+        "V: Ins\nZ4|\n% outro\nV: Vocal\nZ2|\nV: Ins\nZ2|\n"
+    )
+    clean = (
+        "X:1\nT:\nM:4/4\nL:1/16\nQ:1/4=129\nV: Vocal\nV: Ins\nK:C\n"
+        "% chorus\nV: Vocal\n"
+        'z8e4g4|"C"c\'2g2g2e2e2d2d2c2|"C"d2e4z6e2g2|"Am7"a3a3a2a4z4|\n'
+        "V: Ins\nZ4|\n% outro\nV: Vocal\nZ2|\nV: Ins\nZ2|\n"
+    )
+    assert vocal_motif_loops(looped)[1] >= 2
+    assert vocal_motif_loops(clean) == (1, 1)
+    base_row = {
+        "abc_valid": True, "truncated": False, "T_abc": 45.0, "end_reason": "sampled_abc_end",
+        "outro_source": "injected", "motif_repetition": 0.125, "vocal_sung_pct": 0.7,
+        "max_consec_sung_rest": 1, "mean_base_nll": 0.3,
+    }
+    s_loop = aesthetic_bo_score_v12(45.0, "Mandarin, Pop, 63 BPM, 4/4", "[Chorus]\n我还爱你", {**base_row, "stripped_abc": looped, "note_syl_ratio": 1.617}, flex=True)
+    s_clean = aesthetic_bo_score_v12(45.0, "Mandarin, Pop, 63 BPM, 4/4", "[Chorus]\n我还爱你", {**base_row, "stripped_abc": clean, "note_syl_ratio": 0.979}, flex=True)
+    assert math.isfinite(aesthetic_bo_score_flex(45.0, "Mandarin, Pop, 63 BPM, 4/4", "[Chorus]\n我还爱你", {**base_row, "stripped_abc": clean, "note_syl_ratio": 0.979}))
+    assert s_loop - s_clean >= 15.0
+
+
+def test_bundled_r12_checkpoints_and_aliases():
+    assert resolve_adapter_dir("r12c") == default_r12c_adapter()
+    assert resolve_adapter_dir("r12d") == default_r12d_adapter()
+    assert resolve_adapter_dir("r10c") == default_r10c_adapter()
+    assert resolve_adapter_dir(None, mode="r12_guard_v12_flex") == default_r12d_adapter()
+    assert resolve_adapter_dir(None, mode="lora_guard_v9") == default_r10c_adapter()
+
+    specs = [
+        (default_r12c_adapter(), 7357184, "d12873402ba05e47d5950a0065aa1b583d27b39c20e79584e168f2780b9cb8b5", 128, 16, 32, set(range(12, 28)), False),
+        (default_r12d_adapter(), 12488720, "642620b86ac9bdda267bc9c4b439fd4a302960adc0f5c65f8ce78ab1f6fb3768", 280, 8, 16, set(range(8, 28)), True),
+    ]
+    for ckpt, exp_size, exp_sha, exp_n, exp_r, exp_a, exp_layers, allow_mlp in specs:
+        raw = (ckpt / "adapter_model.safetensors").read_bytes()
+        assert len(raw) == exp_size
+        assert hashlib.sha256(raw).hexdigest() == exp_sha
+        hlen = struct.unpack("<Q", raw[:8])[0]
+        header = json.loads(raw[8:8 + hlen].decode("utf-8"))
+        keys = [k for k in header if k != "__metadata__"]
+        assert len(keys) == exp_n
+        layers = set()
+        for key in keys:
+            assert header[key]["dtype"] == "BF16"
+            mod_path, kind = parse_lora_tensor_key(key)
+            assert kind in ("A", "B") and "nar_" not in mod_path
+            if not allow_mlp:
+                assert ".mlp." not in mod_path
+            layers.add(int(mod_path.split(".")[2]))
+        assert layers == exp_layers
+        cfg_text = (ckpt / "adapter_config.json").read_text(encoding="utf-8")
+        assert "/workspace" not in cfg_text
+        cfg = json.loads(cfg_text)
+        assert cfg["base_model_name_or_path"] == "m-a-p/YuE2-3B"
+        assert cfg["r"] == exp_r and cfg["lora_alpha"] == exp_a
